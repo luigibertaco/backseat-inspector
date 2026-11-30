@@ -93,6 +93,7 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
         </div>
       </header>
       <p class="screen-copy">${shell.currentScreen.body}</p>
+      ${renderAppNotices(tripRecording?.error, tripRecording?.notices)}
       ${renderMountingModes(shell)}
       ${renderPermissionDiagnostics(shell, permissionDiagnostics)}
       ${renderTripRecovery(shell, tripRecording?.recovery)}
@@ -100,6 +101,29 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
       ${renderComfortReport(shell, tripRecording?.activeTrip)}
       ${renderScreenTabs(shell)}
       <button class="primary-action" type="button" data-action="primary">${shell.currentScreen.action}</button>
+    </section>
+  `;
+}
+
+export function formatActionError(error) {
+  const detail = error?.message || (typeof error === "string" ? error : "");
+  const suffix = detail ? ` (${String(detail).slice(0, 160)})` : "";
+
+  return `That did not work${suffix}. You can try again.`;
+}
+
+function renderAppNotices(error, notices = []) {
+  const messages = (notices ?? []).filter(Boolean);
+
+  if (!error && messages.length === 0) {
+    return "";
+  }
+
+  return `
+    <section class="app-notices" role="status" aria-live="polite" aria-label="Notices">
+      ${error ? `<p class="app-notice app-notice-error">${escapeHtml(error)}</p>` : ""}
+      ${messages.map((message) => `<p class="app-notice">${escapeHtml(message)}</p>`).join("")}
+      <button class="app-notice-dismiss" type="button" data-action="dismiss-notices">Dismiss</button>
     </section>
   `;
 }
@@ -682,7 +706,9 @@ function formatRecoveryAction(action) {
 }
 
 function formatPermission(diagnostic) {
-  return formatStatus(diagnostic?.permission ?? diagnostic?.availability ?? "unavailable");
+  const status = formatStatus(diagnostic?.permission ?? diagnostic?.availability ?? "unavailable");
+
+  return diagnostic?.message ? `${status} (${diagnostic.message})` : status;
 }
 
 function formatGps(gps) {
@@ -690,7 +716,7 @@ function formatGps(gps) {
     return `Active (${Math.round(gps.accuracyMeters)} m accuracy)`;
   }
 
-  return formatStatus(gps?.permission ?? gps?.availability ?? "unavailable");
+  return formatPermission(gps);
 }
 
 function formatStatus(status) {

@@ -2,7 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  CORRUPT_TRIP_NOTICE,
+  STORAGE_UNAVAILABLE_NOTICE,
   createLocalStorageTripStore,
+  createResilientStorage,
   createMemoryTripStore,
   createTripRecorder,
   getOrCreateLocalDeviceId,
@@ -222,6 +225,117 @@ test("local Trip store survives reloads and keeps a stable local device id", asy
 
   assert.equal(deviceId, "device-generated");
   assert.equal(getOrCreateLocalDeviceId(storage, () => "device-next"), "device-generated");
+});
+
+test("corrupt stored active Trip JSON is discarded with a one-time notice", async () => {
+  const storage = createFakeStorage();
+  storage.setItem("backseat-inspector.trip.active", '{"tripId":"trip-broken","status":"record');
+  const store = createLocalStorageTripStore(storage);
+
+  const recovery = await recoverInterruptedTrip({ store });
+
+  assert.equal(recovery.hasInterruptedTrip, false);
+  assert.deepEqual(recovery.notices, [CORRUPT_TRIP_NOTICE]);
+  assert.equal(storage.getItem("backseat-inspector.trip.active"), null);
+
+  const nextRecovery = await recoverInterruptedTrip({ store });
+
+  assert.deepEqual(nextRecovery.notices, []);
+});
+
+test("corrupt finished Trip JSON loads as missing instead of throwing", async () => {
+  const storage = createFakeStorage();
+  storage.setItem("backseat-inspector.trip.finished.trip-1", "not json");
+  const store = createLocalStorageTripStore(storage);
+
+  assert.equal(await store.loadTrip("trip-1"), null);
+  assert.deepEqual(store.consumeNotices(), [CORRUPT_TRIP_NOTICE]);
+});
+
+test("throwing storage falls back to memory with an ephemeral device id and a notice", async () => {
+  const throwingStorage = {
+    getItem() {
+      throw new DOMException("blocked", "SecurityError");
+    },
+    setItem() {
+      throw new DOMException("blocked", "SecurityError");
+    },
+    removeItem() {
+      throw new DOMException("blocked", "SecurityError");
+    },
+  };
+  const storage = createResilientStorage(() => throwingStorage);
+  const store = createLocalStorageTripStore(storage);
+  const trip = {
+    tripId: "trip-memory",
+    status: "recording",
+    timestamps: { startedAt: "2026-05-19T10:00:00.000Z", finishedAt: null },
+    streams: { motion: [], gps: [] },
+    confidenceMarkers: [],
+  };
+
+  assert.equal(storage.persistent, false);
+  await store.saveActiveTrip(trip);
+  assert.deepEqual(await store.loadActiveTrip(), trip);
+
+  const recovery = await recoverInterruptedTrip({ store });
+
+  assert.equal(recovery.hasInterruptedTrip, true);
+  assert.deepEqual(recovery.notices, [STORAGE_UNAVAILABLE_NOTICE]);
+
+  let nextId = 0;
+  const createId = () => `ephemeral-${++nextId}`;
+
+  assert.equal(getOrCreateLocalDeviceId(throwingStorage, createId), "ephemeral-1");
+  assert.equal(getOrCreateLocalDeviceId(throwingStorage, createId), "ephemeral-2");
+  assert.equal(getOrCreateLocalDeviceId(storage, createId), "ephemeral-3");
+  assert.equal(getOrCreateLocalDeviceId(storage, createId), "ephemeral-3");
+
+  const afterReload = createResilientStorage(() => throwingStorage);
+
+  assert.equal(getOrCreateLocalDeviceId(afterReload, createId), "ephemeral-4");
+});
+
+test("storage whose accessor throws or is missing still yields a working store", async () => {
+  const blocked = createResilientStorage(() => {
+    throw new DOMException("The operation is insecure.", "SecurityError");
+  });
+  const missing = createResilientStorage(() => undefined);
+
+  for (const storage of [blocked, missing]) {
+    const store = createLocalStorageTripStore(storage);
+
+    assert.equal(storage.persistent, false);
+    assert.equal(await store.loadActiveTrip(), null);
+    await store.saveTrip({ tripId: "t", status: "finished" });
+    assert.equal((await store.loadTrip("t")).status, "finished");
+    assert.deepEqual(store.consumeNotices(), [STORAGE_UNAVAILABLE_NOTICE]);
+  }
+});
+
+test("storage that starts throwing mid-Trip switches to memory without losing writes", async () => {
+  const backing = createFakeStorage();
+  let failing = false;
+  const flaky = {
+    getItem: (key) => backing.getItem(key),
+    setItem: (key, value) => {
+      if (failing) {
+        throw new DOMException("full", "QuotaExceededError");
+      }
+      backing.setItem(key, value);
+    },
+    removeItem: (key) => backing.removeItem(key),
+  };
+  const storage = createResilientStorage(() => flaky);
+  const store = createLocalStorageTripStore(storage);
+
+  assert.equal(storage.persistent, true);
+  failing = true;
+  await store.saveActiveTrip({ tripId: "trip-q", status: "recording" });
+
+  assert.equal(storage.persistent, false);
+  assert.equal((await store.loadActiveTrip()).tripId, "trip-q");
+  assert.deepEqual(store.consumeNotices(), [STORAGE_UNAVAILABLE_NOTICE]);
 });
 
 function createFakeStorage() {

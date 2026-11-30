@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-import { createAppShell, renderAppShell } from "../src/app-shell.js";
+import { createAppShell, formatActionError, renderAppShell } from "../src/app-shell.js";
 
 test("app shell starts in the Start state with paths for Trip and Comfort Report", () => {
   const shell = createAppShell();
@@ -557,3 +557,35 @@ function tripForReview() {
     },
   };
 }
+
+test("app shell renders action errors and storage notices escaped with a dismiss control", () => {
+  const html = renderAppShell(createAppShell(), null, {
+    error: formatActionError(new Error("<img src=x onerror=alert(1)>")),
+    notices: ["A stored Trip could not be read & was discarded.", "<script>x</script>"],
+  });
+
+  assert.match(html, /role="status"/);
+  assert.match(html, /That did not work \(&lt;img src=x onerror=alert\(1\)&gt;\)\. You can try again\./);
+  assert.match(html, /could not be read &amp; was discarded\./);
+  assert.match(html, /&lt;script&gt;x&lt;\/script&gt;/);
+  assert.doesNotMatch(html, /<img|<script/);
+  assert.match(html, /data-action="dismiss-notices"/);
+});
+
+test("app shell omits the notice area when there is nothing to report", () => {
+  const html = renderAppShell(createAppShell(), null, { notices: [] });
+
+  assert.doesNotMatch(html, /app-notices/);
+});
+
+test("start screen shows a permission error message escaped in diagnostics", () => {
+  const html = renderAppShell(createAppShell(), {
+    motion: { availability: "available", permission: "error", message: "<b>gesture</b>" },
+    orientation: { availability: "available", permission: "granted" },
+    gyroscope: { availability: "unavailable", permission: "unavailable" },
+    gps: { availability: "available", permission: "denied", active: false, message: "User denied" },
+  });
+
+  assert.match(html, /Error \(&lt;b&gt;gesture&lt;\/b&gt;\)/);
+  assert.match(html, /Denied \(User denied\)/);
+});
