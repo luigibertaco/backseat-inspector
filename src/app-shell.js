@@ -1,4 +1,5 @@
 import { createComfortReport } from "./comfort-report.js";
+import { escapeHtml } from "./html.js";
 import {
   EVENT_LABELS,
   PERCEIVED_ACCURACY_OPTIONS,
@@ -83,7 +84,7 @@ function findMountingMode(mountingModeId) {
 
 export function renderAppShell(shell = createAppShell(), permissionDiagnostics = null, tripRecording = null) {
   return `
-    <section class="${renderPanelClass(shell, tripRecording?.comfortSignal)}" aria-labelledby="screen-title">
+    <section class="${escapeHtml(renderPanelClass(shell, tripRecording?.comfortSignal))}" aria-labelledby="screen-title">
       <header class="app-header">
         <div class="brand-mark" aria-hidden="true">BI</div>
         <div>
@@ -171,7 +172,7 @@ function renderPermissionDiagnostics(shell, diagnostics) {
           ([label, value]) => `
             <div class="diagnostic">
               <dt>${label}</dt>
-              <dd>${value}</dd>
+              <dd>${escapeHtml(value)}</dd>
             </div>
           `,
         )
@@ -188,12 +189,12 @@ function renderTripRecovery(shell, recovery) {
   return `
     <section class="trip-recovery" aria-label="Interrupted Trip">
       <h2>Interrupted Trip</h2>
-      <p>Started ${recovery.trip.timestamps.startedAt}</p>
+      <p>Started ${escapeHtml(recovery.trip?.timestamps?.startedAt)}</p>
       <div class="recovery-actions">
         ${recovery.actions
           .map(
             (action) => `
-              <button type="button" data-trip-recovery="${action}">${formatRecoveryAction(action)}</button>
+              <button type="button" data-trip-recovery="${escapeHtml(action)}">${escapeHtml(formatRecoveryAction(action))}</button>
             `,
           )
           .join("")}
@@ -213,19 +214,19 @@ function renderTripRecordingStatus(shell, activeTrip, wakeLock) {
     <dl class="diagnostics" aria-label="Trip recording status">
       <div class="diagnostic">
         <dt>Trip</dt>
-        <dd>${activeTrip.status}</dd>
+        <dd>${escapeHtml(activeTrip.status)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Motion Samples</dt>
-        <dd>${activeTrip.streams.motion.length}</dd>
+        <dd>${escapeHtml(activeTrip.streams.motion.length)}</dd>
       </div>
       <div class="diagnostic">
         <dt>GPS Samples</dt>
-        <dd>${activeTrip.streams.gps.length}</dd>
+        <dd>${escapeHtml(activeTrip.streams.gps.length)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Wake Lock</dt>
-        <dd>${wakeLockStatus}</dd>
+        <dd>${escapeHtml(wakeLockStatus)}</dd>
       </div>
     </dl>
   `;
@@ -242,27 +243,27 @@ function renderComfortReport(shell, trip) {
     <dl class="diagnostics" aria-label="Comfort Report GPS summary">
       <div class="diagnostic">
         <dt>Duration</dt>
-        <dd>${formatDuration(report.durationSeconds)}</dd>
+        <dd>${escapeHtml(formatDuration(report.durationSeconds))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Approximate Distance</dt>
-        <dd>${formatDistance(report.gps.approximateDistanceMeters)}</dd>
+        <dd>${escapeHtml(formatDistance(report.gps.approximateDistanceMeters))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Average Speed</dt>
-        <dd>${formatSpeed(report.gps.averageSpeedMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatSpeed(report.gps.averageSpeedMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Maximum Speed</dt>
-        <dd>${formatSpeed(report.gps.maximumSpeedMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatSpeed(report.gps.maximumSpeedMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>GPS Points</dt>
-        <dd>${report.gps.pointCount}</dd>
+        <dd>${escapeHtml(report.gps.pointCount)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Low-accuracy Samples</dt>
-        <dd>${report.gps.lowAccuracySamplePercentage}%</dd>
+        <dd>${escapeHtml(report.gps.lowAccuracySamplePercentage)}%</dd>
       </div>
     </dl>
     ${renderComfortReportViews(report)}
@@ -295,29 +296,29 @@ function renderComfortReportViews(report) {
 function renderComfortReportView(view) {
   return `
     <article class="report-view">
-      <h2>${view.label}</h2>
+      <h2>${escapeHtml(view.label)}</h2>
       ${view.id === "raw" ? renderCapturedData(view.capturedData) : ""}
       <div class="report-view-section">
         <h3>Passenger Comfort</h3>
-        <dl class="diagnostics" aria-label="${view.label} Passenger Comfort">
+        <dl class="diagnostics" aria-label="${escapeHtml(view.label)} Passenger Comfort">
           <div class="diagnostic">
             <dt>Experimental Comfort Index</dt>
-            <dd>${view.passengerComfort.comfortIndex.score}</dd>
+            <dd>${escapeHtml(view.passengerComfort.comfortIndex.score)}</dd>
           </div>
           <div class="diagnostic">
             <dt>Classification</dt>
-            <dd>${view.passengerComfort.comfortIndex.classification}</dd>
+            <dd>${escapeHtml(view.passengerComfort.comfortIndex.classification)}</dd>
           </div>
           <div class="diagnostic">
             <dt>Comfort Events</dt>
-            <dd>${view.passengerComfort.eventCount}</dd>
+            <dd>${escapeHtml(view.passengerComfort.eventCount)}</dd>
           </div>
           <div class="diagnostic">
             <dt>Event influence</dt>
-            <dd>${formatMultiplier(view.confidenceAdjustment.eventImpactMultiplier)}</dd>
+            <dd>${escapeHtml(formatMultiplier(view.confidenceAdjustment.eventImpactMultiplier))}</dd>
           </div>
         </dl>
-        <p>${view.confidenceAdjustment.explanation}</p>
+        <p>${escapeHtml(view.confidenceAdjustment.explanation)}</p>
       </div>
       <div class="report-view-section">
         <h3>Driver Control</h3>
@@ -334,11 +335,11 @@ function renderCapturedData(capturedData) {
       <dl class="diagnostics" aria-label="Raw View captured data">
         <div class="diagnostic">
           <dt>Motion Samples</dt>
-          <dd>${capturedData.motionSampleCount}</dd>
+          <dd>${escapeHtml(capturedData.motionSampleCount)}</dd>
         </div>
         <div class="diagnostic">
           <dt>GPS Samples</dt>
-          <dd>${capturedData.gpsSampleCount}</dd>
+          <dd>${escapeHtml(capturedData.gpsSampleCount)}</dd>
         </div>
       </dl>
     </div>
@@ -353,7 +354,7 @@ function renderDriverControlSummary(driverControl) {
   return `
     <ul class="driver-control-list">
       ${driverControl.interpretations
-        .map((interpretation) => `<li>${interpretation}</li>`)
+        .map((interpretation) => `<li>${escapeHtml(interpretation)}</li>`)
         .join("")}
     </ul>
   `;
@@ -377,12 +378,12 @@ function renderConfidenceMarkers(confidenceMarkers) {
           .map(
             (marker) => `
               <article class="confidence-marker">
-                <h3>${formatStatus(marker.type)}</h3>
-                <p>${marker.reason}</p>
-                <dl class="diagnostics" aria-label="${formatStatus(marker.type)} confidence marker">
+                <h3>${escapeHtml(formatStatus(marker.type))}</h3>
+                <p>${escapeHtml(marker.reason)}</p>
+                <dl class="diagnostics" aria-label="${escapeHtml(formatStatus(marker.type))} confidence marker">
                   <div class="diagnostic">
                     <dt>Severity</dt>
-                    <dd>${formatStatus(marker.severity)}</dd>
+                    <dd>${escapeHtml(formatStatus(marker.severity))}</dd>
                   </div>
                 </dl>
               </article>
@@ -412,10 +413,10 @@ function renderComfortEvents(events) {
           .map(
             (event) => `
               <article class="comfort-event">
-                <h3>${formatComfortEventType(event.type)}</h3>
-                <p>${event.explanation}</p>
+                <h3>${escapeHtml(formatComfortEventType(event.type))}</h3>
+                <p>${escapeHtml(event.explanation)}</p>
                 ${renderDriverControl(event)}
-                <dl class="diagnostics" aria-label="${formatComfortEventType(event.type)} intensity">
+                <dl class="diagnostics" aria-label="${escapeHtml(formatComfortEventType(event.type))} intensity">
                   ${renderComfortEventMetrics(event)}
                 </dl>
               </article>
@@ -481,7 +482,7 @@ function renderEventLabelControls(events, tripReview) {
 
       return `
         <fieldset class="event-label-control">
-          <legend>${formatComfortEventType(event.type)}</legend>
+          <legend>${escapeHtml(formatComfortEventType(event.type))}</legend>
           ${renderSelectField({
             label: "Event Label",
             name: `eventLabel:${event.eventId}`,
@@ -506,11 +507,11 @@ function renderSavedTripReview(tripReview) {
       <dl class="diagnostics" aria-label="Saved Trip Review summary">
         <div class="diagnostic">
           <dt>Perceived comfort</dt>
-          <dd>${formatStatus(tripReview.overall?.perceivedComfort ?? "")}</dd>
+          <dd>${escapeHtml(formatStatus(tripReview.overall?.perceivedComfort ?? ""))}</dd>
         </div>
         <div class="diagnostic">
           <dt>Perceived app accuracy</dt>
-          <dd>${formatStatus(tripReview.overall?.perceivedAccuracy ?? "")}</dd>
+          <dd>${escapeHtml(formatStatus(tripReview.overall?.perceivedAccuracy ?? ""))}</dd>
         </div>
       </dl>
       ${renderSavedEventLabels(tripReview.eventLabels)}
@@ -532,9 +533,9 @@ function renderSavedEventLabels(eventLabels) {
         .map(
           (eventLabel) => `
             <li>
-              <strong>${formatComfortEventType(eventLabel.eventType)}</strong>:
-              ${formatStatus(eventLabel.label)}
-              ${eventLabel.note ? `<span>${eventLabel.note}</span>` : ""}
+              <strong>${escapeHtml(formatComfortEventType(eventLabel.eventType))}</strong>:
+              ${escapeHtml(formatStatus(eventLabel.label))}
+              ${eventLabel.note ? `<span>${escapeHtml(eventLabel.note)}</span>` : ""}
             </li>
           `,
         )
@@ -548,19 +549,19 @@ function renderSavedReviewText(label, value) {
     return "";
   }
 
-  return `<p><strong>${label}:</strong> ${value}</p>`;
+  return `<p><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</p>`;
 }
 
 function renderSelectField({ label, name, options, value }) {
   return `
     <label class="form-field">
-      <span>${label}</span>
-      <select name="${name}">
+      <span>${escapeHtml(label)}</span>
+      <select name="${escapeHtml(name)}">
         <option value="">Choose</option>
         ${options
           .map(
             (option) =>
-              `<option value="${option.value}"${option.value === value ? " selected" : ""}>${option.label}</option>`,
+              `<option value="${escapeHtml(option.value)}"${option.value === value ? " selected" : ""}>${escapeHtml(option.label)}</option>`,
           )
           .join("")}
       </select>
@@ -571,8 +572,8 @@ function renderSelectField({ label, name, options, value }) {
 function renderTextareaField({ label, name, value = "" }) {
   return `
     <label class="form-field">
-      <span>${label}</span>
-      <textarea name="${name}" rows="2">${value ?? ""}</textarea>
+      <span>${escapeHtml(label)}</span>
+      <textarea name="${escapeHtml(name)}" rows="2">${escapeHtml(value)}</textarea>
     </label>
   `;
 }
@@ -586,7 +587,7 @@ function renderDriverControl(event) {
     return "";
   }
 
-  return `<p>${event.driverControl.interpretation}</p>`;
+  return `<p>${escapeHtml(event.driverControl.interpretation)}</p>`;
 }
 
 function renderComfortEventMetrics(event) {
@@ -594,8 +595,8 @@ function renderComfortEventMetrics(event) {
   const sustainedJerkMetric = Number.isFinite(metrics.peakAbsJerkMetersPerSecondCubed)
     ? `
     <div class="diagnostic">
-      <dt>Peak ${metrics.axis} jerk</dt>
-      <dd>${formatJerk(metrics.peakAbsJerkMetersPerSecondCubed)}</dd>
+      <dt>Peak ${escapeHtml(metrics.axis)} jerk</dt>
+      <dd>${escapeHtml(formatJerk(metrics.peakAbsJerkMetersPerSecondCubed))}</dd>
     </div>
   `
     : "";
@@ -604,11 +605,11 @@ function renderComfortEventMetrics(event) {
     return `
       <div class="diagnostic">
         <dt>Peak lateral jerk</dt>
-        <dd>${formatJerk(metrics.peakAbsJerkMetersPerSecondCubed)}</dd>
+        <dd>${escapeHtml(formatJerk(metrics.peakAbsJerkMetersPerSecondCubed))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Lateral change</dt>
-        <dd>${formatAcceleration(metrics.lateralDeltaMetersPerSecondSquared)}</dd>
+        <dd>${escapeHtml(formatAcceleration(metrics.lateralDeltaMetersPerSecondSquared))}</dd>
       </div>
     `;
   }
@@ -617,16 +618,16 @@ function renderComfortEventMetrics(event) {
     return `
       <div class="diagnostic">
         <dt>Peak vertical intensity</dt>
-        <dd>${formatAcceleration(metrics.peakAbsMetersPerSecondSquared)}</dd>
+        <dd>${escapeHtml(formatAcceleration(metrics.peakAbsMetersPerSecondSquared))}</dd>
       </div>
       ${sustainedJerkMetric}
       <div class="diagnostic">
         <dt>Speed at impact</dt>
-        <dd>${formatOptionalSpeed(metrics.speedAtPeakMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatOptionalSpeed(metrics.speedAtPeakMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Event samples</dt>
-        <dd>${metrics.sampleCount}</dd>
+        <dd>${escapeHtml(metrics.sampleCount)}</dd>
       </div>
     `;
   }
@@ -635,37 +636,37 @@ function renderComfortEventMetrics(event) {
     return `
       <div class="diagnostic">
         <dt>Peak vertical intensity</dt>
-        <dd>${formatAcceleration(metrics.peakAbsMetersPerSecondSquared)}</dd>
+        <dd>${escapeHtml(formatAcceleration(metrics.peakAbsMetersPerSecondSquared))}</dd>
       </div>
       ${sustainedJerkMetric}
       <div class="diagnostic">
         <dt>Start speed</dt>
-        <dd>${formatOptionalSpeed(metrics.speedAtStartMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatOptionalSpeed(metrics.speedAtStartMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>End speed</dt>
-        <dd>${formatOptionalSpeed(metrics.speedAtEndMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatOptionalSpeed(metrics.speedAtEndMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Speed response</dt>
-        <dd>${formatStatus(metrics.speedResponse)}</dd>
+        <dd>${escapeHtml(formatStatus(metrics.speedResponse))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Event samples</dt>
-        <dd>${metrics.sampleCount}</dd>
+        <dd>${escapeHtml(metrics.sampleCount)}</dd>
       </div>
     `;
   }
 
   return `
     <div class="diagnostic">
-      <dt>Peak ${metrics.axis} intensity</dt>
-      <dd>${formatAcceleration(metrics.peakAbsMetersPerSecondSquared)}</dd>
+      <dt>Peak ${escapeHtml(metrics.axis)} intensity</dt>
+      <dd>${escapeHtml(formatAcceleration(metrics.peakAbsMetersPerSecondSquared))}</dd>
     </div>
     ${sustainedJerkMetric}
     <div class="diagnostic">
       <dt>Event samples</dt>
-      <dd>${metrics.sampleCount}</dd>
+      <dd>${escapeHtml(metrics.sampleCount)}</dd>
     </div>
   `;
 }
@@ -697,7 +698,11 @@ function formatStatus(status) {
     return "Not set";
   }
 
-  const label = status.split("-").join(" ");
+  const label = String(status).split("-").join(" ").trim();
+
+  if (!label) {
+    return "Not set";
+  }
 
   return `${label[0].toUpperCase()}${label.slice(1)}`;
 }

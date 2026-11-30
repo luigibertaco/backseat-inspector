@@ -390,6 +390,105 @@ test("Comfort Report screen renders a saved Trip Review summary", () => {
   assert.match(html, /Try the same route again/);
 });
 
+const TEXTAREA_BREAKOUT = "</textarea><img src=x onerror=alert(1)>";
+const ATTRIBUTE_BREAKOUT = '" onmouseover="x';
+const HOSTILE_TEXT = `${TEXTAREA_BREAKOUT}${ATTRIBUTE_BREAKOUT}`;
+const ESCAPED_HOSTILE_TEXT =
+  "&lt;/textarea&gt;&lt;img src=x onerror=alert(1)&gt;&quot; onmouseover=&quot;x";
+
+function tripWithHostileText() {
+  return {
+    ...tripForReview(),
+    confidenceMarkers: [{ type: "moved-phone", severity: "high", reason: HOSTILE_TEXT }],
+    tripReview: {
+      tripId: "trip-review-ui",
+      submittedAt: "2026-05-19T10:20:00.000Z",
+      eventLabels: [
+        {
+          eventId: "hard-braking-250-250-0",
+          eventType: "hard-braking",
+          eventStartedAtMs: 250,
+          eventEndedAtMs: 250,
+          label: "correct",
+          note: HOSTILE_TEXT,
+        },
+      ],
+      overall: {
+        perceivedComfort: "mixed",
+        perceivedAccuracy: "mostly-accurate",
+        missedComfortEvents: HOSTILE_TEXT,
+        notes: HOSTILE_TEXT,
+      },
+    },
+  };
+}
+
+test("Comfort Report screen escapes stored Trip text instead of rendering it as HTML", () => {
+  const html = renderAppShell(createAppShell("comfort-report"), null, {
+    activeTrip: tripWithHostileText(),
+  });
+
+  assert.doesNotMatch(html, /<img/i);
+  assert.doesNotMatch(html, /<\/textarea><img/i);
+  assert.doesNotMatch(html, /" onmouseover="/);
+  assert.equal(html.split("</textarea>").length - 1, html.split("<textarea").length - 1);
+  // Confidence Marker reason, saved event note, saved missed events, saved notes,
+  // plus the event note and two whole-Trip textareas.
+  assert.equal(html.split(ESCAPED_HOSTILE_TEXT).length - 1, 7);
+});
+
+test("Trip Review textareas round-trip escaped stored text", () => {
+  const html = renderAppShell(createAppShell("comfort-report"), null, {
+    activeTrip: tripWithHostileText(),
+  });
+
+  for (const name of ["missedComfortEvents", "notes", "eventNote:hard-braking-250-250-0"]) {
+    const match = html.match(new RegExp(`<textarea name="${name}" rows="2">([\\s\\S]*?)</textarea>`));
+
+    assert.ok(match, `expected textarea ${name}`);
+    assert.equal(match[1], ESCAPED_HOSTILE_TEXT);
+    assert.equal(decodeHtmlText(match[1]), HOSTILE_TEXT);
+  }
+});
+
+test("Comfort Report screen escapes stored values used in attributes and status labels", () => {
+  const trip = tripWithHostileText();
+
+  trip.confidenceMarkers = [
+    { type: { not: "a string" }, severity: 3, reason: "Placement changed." },
+    { type: 'moved" autofocus onfocus="alert(1)', severity: "-", reason: "Placement changed." },
+  ];
+
+  const html = renderAppShell(createAppShell("comfort-report"), null, { activeTrip: trip });
+
+  assert.match(html, /\[object Object\]/);
+  assert.match(html, /<dd>3<\/dd>/);
+  assert.match(html, /aria-label="Moved&quot; autofocus onfocus=&quot;alert\(1\) confidence marker"/);
+  assert.doesNotMatch(html, /" autofocus onfocus="/);
+});
+
+test("Interrupted Trip recovery escapes the stored start timestamp", () => {
+  const html = renderAppShell(createAppShell("start"), null, {
+    recovery: {
+      hasInterruptedTrip: true,
+      trip: { timestamps: { startedAt: TEXTAREA_BREAKOUT } },
+      actions: ["continue", "finish", "discard"],
+    },
+  });
+
+  assert.doesNotMatch(html, /<img/i);
+  assert.match(html, /Started &lt;\/textarea&gt;&lt;img src=x onerror=alert\(1\)&gt;/);
+});
+
+function decodeHtmlText(text) {
+  return text
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&amp;", "&");
+}
+
 test("recording screen uses Comfort Signal as ambient color without live scoring language", () => {
   const html = renderAppShell(createAppShell("recording"), null, {
     activeTrip: {
@@ -416,6 +515,18 @@ test("static entrypoint mounts the app shell with a browser module", async () =>
 
   assert.match(html, /<main[^>]+id="app"/);
   assert.match(html, /<script type="module" src="\.\/src\/main\.js"><\/script>/);
+});
+
+test("static entrypoint declares a restrictive Content Security Policy", async () => {
+  const html = await readFile(new URL("../index.html", import.meta.url), "utf8");
+  const csp = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)">/)?.[1];
+
+  assert.ok(csp, "expected a CSP meta tag");
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /script-src 'self'(;|$)/);
+  assert.match(csp, /object-src 'none'/);
+  assert.match(csp, /base-uri 'none'/);
+  assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/);
 });
 
 test("project exposes local development and test commands", async () => {
