@@ -92,7 +92,7 @@ export function createBrowserTripCapture({
       .then(onSample)
       .catch((error) => {
         // Writes still in flight when the Trip finishes are expected to fail; drop them.
-        if (!stopped && recorder.snapshot?.()?.status === "recording") {
+        if (!stopped && recorder.recordingStatus?.()?.status === "recording") {
           throw error;
         }
       });

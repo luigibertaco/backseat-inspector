@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-import { createAppShell, formatActionError, renderAppShell } from "../src/app-shell.js";
+import { createAppShell, formatActionError, renderAppShell, renderRecordingLiveView } from "../src/app-shell.js";
 import { compactTripFromMotionFixture } from "./support/compact-trip.js";
 
 test("app shell starts in the Start state with paths for Trip and Comfort Report", () => {
@@ -86,16 +86,15 @@ test("start screen offers interrupted Trip recovery actions", () => {
   assert.match(html, /data-trip-recovery="continue"/);
 });
 
-test("recording screen stays minimal with captured-summary status, wake lock status, and finish action", () => {
+test("recording screen stays minimal with compact-storage status, wake lock status, and finish action", () => {
   const html = renderAppShell(createAppShell("recording"), null, {
-    activeTrip: {
-      schemaVersion: "2",
+    recordingStatus: {
       status: "recording",
-      streams: {
-        gps: [{ timestamp: 1000 }, { timestamp: 2000 }],
-      },
-      motionSummary: { observedCount: 4321, retainedEventSampleCount: 0 },
-      comfortEvents: [],
+      motionSamplesObserved: 4321,
+      eventSamplesKept: 0,
+      comfortEvents: 0,
+      gpsSamples: 2,
+      storage: "saved",
     },
     wakeLock: {
       state: "active",
@@ -108,6 +107,8 @@ test("recording screen stays minimal with captured-summary status, wake lock sta
   assert.match(html, /<dt>Event Samples Kept<\/dt>\s*<dd>0<\/dd>/);
   assert.match(html, /<dt>Comfort Events<\/dt>\s*<dd>0<\/dd>/);
   assert.match(html, /<dt>GPS Samples<\/dt>\s*<dd>2<\/dd>/);
+  assert.match(html, /<dt>Storage<\/dt>\s*<dd>Saved<\/dd>/);
+  assert.match(html, /<dt>Wake Lock<\/dt>\s*<dd>Active<\/dd>/);
   assert.doesNotMatch(html, /<dt>Motion Samples<\/dt>/);
   assert.match(html, /Wake Lock/);
   assert.match(html, /Active/);
@@ -500,16 +501,62 @@ function decodeHtmlText(text) {
     .replaceAll("&amp;", "&");
 }
 
+test("recording status labels each Storage state and escapes the status values", () => {
+  const status = (storage) =>
+    renderAppShell(createAppShell("recording"), null, {
+      recordingStatus: {
+        status: "<b>recording</b>",
+        motionSamplesObserved: 10,
+        eventSamplesKept: 3,
+        comfortEvents: 1,
+        gpsSamples: 0,
+        storage,
+      },
+    });
+
+  assert.match(status("saved"), /<dt>Storage<\/dt>\s*<dd>Saved<\/dd>/);
+  assert.match(status("memory-only"), /<dt>Storage<\/dt>\s*<dd>Memory only<\/dd>/);
+  assert.match(status("failed"), /<dt>Storage<\/dt>\s*<dd>Not saved<\/dd>/);
+  assert.match(status(null), /<dt>Storage<\/dt>\s*<dd>Not saved yet<\/dd>/);
+  assert.match(status("saved"), /<dt>Event Samples Kept<\/dt>\s*<dd>3<\/dd>/);
+  assert.match(status("saved"), /<dt>Wake Lock<\/dt>\s*<dd>Unavailable<\/dd>/);
+  assert.match(status("saved"), /&lt;b&gt;recording&lt;\/b&gt;/);
+});
+
+test("recording live view renders only the status region and panel class, matching the full screen", () => {
+  const shell = createAppShell("recording");
+  const tripRecording = {
+    recordingStatus: {
+      status: "recording",
+      motionSamplesObserved: 99,
+      eventSamplesKept: 0,
+      comfortEvents: 0,
+      gpsSamples: 4,
+      storage: "memory-only",
+    },
+    comfortSignal: { tone: "noticeable", className: "comfort-signal-noticeable" },
+    wakeLock: { state: "active", label: "Active" },
+  };
+  const live = renderRecordingLiveView(shell, tripRecording);
+  const full = renderAppShell(shell, null, tripRecording);
+
+  assert.equal(live.panelClass, "app-panel comfort-signal-noticeable");
+  assert.match(live.statusHtml, /^<dl[^>]+data-region="recording-status"/);
+  assert.doesNotMatch(live.statusHtml, /Finish Trip|data-action="primary"/);
+  assert.ok(full.includes(live.statusHtml));
+  assert.ok(full.includes(`class="${live.panelClass}"`));
+  assert.deepEqual(renderRecordingLiveView(createAppShell("start"), tripRecording).statusHtml, "");
+});
+
 test("recording screen uses Comfort Signal as ambient color without live scoring language", () => {
   const html = renderAppShell(createAppShell("recording"), null, {
-    activeTrip: {
-      schemaVersion: "2",
+    recordingStatus: {
       status: "recording",
-      streams: {
-        gps: [],
-      },
-      motionSummary: { observedCount: 0, retainedEventSampleCount: 0 },
-      comfortEvents: [],
+      motionSamplesObserved: 0,
+      eventSamplesKept: 0,
+      comfortEvents: 0,
+      gpsSamples: 0,
+      storage: "saved",
     },
     comfortSignal: {
       tone: "strong",

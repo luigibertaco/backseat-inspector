@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { createComfortSignal } from "../src/comfort-signal.js";
 import { createBrowserTripCapture } from "../src/trip-capture.js";
 import { createMemoryTripStore, createTripRecorder } from "../src/trip-recorder.js";
 
@@ -36,6 +37,41 @@ test("Trip capture summarizes motion readings and records GPS samples on the act
   assert.equal(trip.motionSummary.lastTimestamp, 1_700_000_000_010);
   assert.equal(trip.streams.gps[0].speedMetersPerSecond, 12);
   assert.equal(changes.length, 2);
+});
+
+test("Comfort Signal observes every live motion reading even though no-event readings are not retained", async () => {
+  const observed = [];
+  const comfortSignal = createComfortSignal();
+  const signal = {
+    observeMotionSample(sample) {
+      observed.push(sample);
+      return comfortSignal.observeMotionSample(sample);
+    },
+  };
+  const { browser, recorder, store } = await startCapture({ signal });
+  const writesAfterStart = store.writes.length;
+
+  for (let index = 0; index < 120; index += 1) {
+    browser.emitMotion({ timeStamp: index * 16, acceleration: { x: 0.05, y: 0.02, z: 0.01 } });
+  }
+
+  // A single jolt shows in the Comfort Signal right away; it has not become a stored Comfort Event.
+  browser.emitMotion({ timeStamp: 120 * 16, acceleration: { x: 3.0, y: 0, z: 0 } });
+  await settle();
+
+  assert.equal(observed.length, 121);
+  assert.equal(observed.at(-1).timestamp, 1_700_000_000_000 + 120 * 16);
+  assert.notEqual(comfortSignal.snapshot().tone, "calm");
+
+  const status = recorder.recordingStatus();
+  assert.equal(status.motionSamplesObserved, 121);
+  assert.equal(status.eventSamplesKept, 0);
+  assert.equal(status.comfortEvents, 0);
+
+  const trip = recorder.snapshot();
+  assert.deepEqual(Object.keys(trip.streams), ["gps"]);
+  assert.equal(JSON.stringify(trip).includes(String(1_700_000_000_000 + 16)), false);
+  assert.equal(store.writes.length, writesAfterStart);
 });
 
 test("denied location during a Trip adds one gps-unavailable Confidence Marker", async () => {
@@ -105,7 +141,7 @@ test("samples still in flight when the Trip finishes are dropped without unhandl
   assert.deepEqual(unhandled, []);
 });
 
-async function startCapture() {
+async function startCapture({ signal = null } = {}) {
   const store = createMemoryTripStore();
   const recorder = createTripRecorder({ store, createTripId: () => "trip-1", deviceId: "device-1" });
   await recorder.startTrip({ mountingMode: "fixed-mount" });
@@ -119,6 +155,7 @@ async function startCapture() {
       fromEventTimeStamp: (timeStamp) => 1_700_000_000_000 + timeStamp,
     },
     onSample: (value) => changes.push(value),
+    signal,
   });
 
   capture.start();

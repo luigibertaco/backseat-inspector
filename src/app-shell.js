@@ -97,13 +97,33 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
       ${renderMountingModes(shell)}
       ${renderPermissionDiagnostics(shell, permissionDiagnostics)}
       ${renderTripRecovery(shell, tripRecording?.recovery)}
-      ${renderTripRecordingStatus(shell, tripRecording?.activeTrip, tripRecording?.wakeLock)}
+      ${renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock)}
       ${renderComfortReport(shell, tripRecording?.activeTrip)}
       ${renderScreenTabs(shell)}
       <button class="primary-action" type="button" data-action="primary">${shell.currentScreen.action}</button>
     </section>
   `;
 }
+
+/**
+ * The parts of the recording screen that change while a Trip records: the
+ * panel class (Comfort Signal) and the recording status list. The render
+ * scheduler patches only these, so the Finish button and the rest of the
+ * screen are not recreated on every tick (a recreated button can swallow a
+ * tap whose pointerdown and pointerup land on different elements).
+ */
+export function renderRecordingLiveView(shell, tripRecording = null) {
+  return {
+    panelClass: renderPanelClass(shell, tripRecording?.comfortSignal),
+    statusHtml: renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock).trim(),
+  };
+}
+
+const STORAGE_STATUS_LABELS = {
+  saved: "Saved",
+  "memory-only": "Memory only",
+  failed: "Not saved",
+};
 
 export function formatActionError(error) {
   const detail = error?.message || (typeof error === "string" ? error : "");
@@ -227,35 +247,41 @@ function renderTripRecovery(shell, recovery) {
   `;
 }
 
-function renderTripRecordingStatus(shell, activeTrip, wakeLock) {
-  if (shell.currentScreen.id !== "recording" || !activeTrip) {
+// `recordingStatus` is the recorder's cheap status view (see
+// `recordingStatus()` in trip-recorder.js), not a Trip.
+function renderTripRecordingStatus(shell, recordingStatus, wakeLock) {
+  if (shell.currentScreen.id !== "recording" || !recordingStatus) {
     return "";
   }
 
   const wakeLockStatus = wakeLock?.label ?? "Unavailable";
-  const motionSummary = activeTrip.motionSummary ?? {};
+  const storageStatus = STORAGE_STATUS_LABELS[recordingStatus.storage] ?? "Not saved yet";
 
   return `
-    <dl class="diagnostics" aria-label="Trip recording status">
+    <dl class="diagnostics" aria-label="Trip recording status" data-region="recording-status">
       <div class="diagnostic">
         <dt>Trip</dt>
-        <dd>${escapeHtml(activeTrip.status)}</dd>
+        <dd>${escapeHtml(recordingStatus.status)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Motion Samples Observed</dt>
-        <dd>${escapeHtml(motionSummary.observedCount ?? 0)}</dd>
+        <dd>${escapeHtml(recordingStatus.motionSamplesObserved ?? 0)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Event Samples Kept</dt>
-        <dd>${escapeHtml(motionSummary.retainedEventSampleCount ?? 0)}</dd>
+        <dd>${escapeHtml(recordingStatus.eventSamplesKept ?? 0)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Comfort Events</dt>
-        <dd>${escapeHtml(activeTrip.comfortEvents?.length ?? 0)}</dd>
+        <dd>${escapeHtml(recordingStatus.comfortEvents ?? 0)}</dd>
       </div>
       <div class="diagnostic">
         <dt>GPS Samples</dt>
-        <dd>${escapeHtml(activeTrip.streams?.gps?.length ?? 0)}</dd>
+        <dd>${escapeHtml(recordingStatus.gpsSamples ?? 0)}</dd>
+      </div>
+      <div class="diagnostic">
+        <dt>Storage</dt>
+        <dd>${escapeHtml(storageStatus)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Wake Lock</dt>

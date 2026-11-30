@@ -131,39 +131,171 @@ test("a long no-event Trip stays compact while motion is observed", async () => 
   assert.ok(JSON.stringify(finished).length < emptyTripLength + 300);
 });
 
-test("Trip recorder persists in local batches and keeps every GPS sample", async () => {
+test("no-event motion readings never write by themselves, however many arrive", async () => {
+  const store = createMemoryTripStore();
+  const interval = createFakeInterval();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-quiet",
+    deviceId: "d",
+    ...interval.options,
+  });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  assert.equal(store.writes.length, 1);
+
+  for (let index = 0; index < 600; index += 1) {
+    await recorder.recordMotionSample(quietMotion(index));
+  }
+
+  assert.equal(store.writes.length, 1);
+  assert.equal(recorder.hasUnsavedChanges, true);
+  assert.equal(recorder.recordingStatus().motionSamplesObserved, 600);
+  assert.equal((await store.loadActiveTrip()).motionSummary.observedCount, 0);
+});
+
+test("GPS samples persist promptly, carrying the latest motion summary", async () => {
   const store = createMemoryTripStore();
   const recorder = createTripRecorder({
     store,
-    now: sequenceClock("2026-05-19T10:00:00.000Z"),
-    createTripId: () => "trip-batched",
-    deviceId: "device-local",
-    batchSize: 3,
+    createTripId: () => "trip-gps",
+    deviceId: "d",
+    ...createFakeInterval().options,
   });
 
   await recorder.startTrip({ mountingMode: "horizontal-console" });
+  await recorder.recordMotionSample(quietMotion(0));
+  await recorder.recordMotionSample(quietMotion(1));
 
-  await recorder.recordMotionSample({ timestamp: 0, acceleration: { x: 0, y: 0, z: 0 } });
-  await recorder.recordMotionSample({ timestamp: 20, acceleration: { x: 0.1, y: 0, z: 0 } });
+  for (const timestamp of [1000, 2000]) {
+    const writesBefore = store.writes.length;
 
-  assert.equal(store.writes.length, 1);
-
-  await recorder.recordGpsSample({
-    timestamp: 1000,
-    latitude: -34.9285,
-    longitude: 138.6007,
-    accuracyMeters: 7,
-  });
+    await recorder.recordGpsSample({ timestamp, latitude: -34.9285, longitude: 138.6007, accuracyMeters: 7 });
+    assert.equal(store.writes.length, writesBefore + 1);
+  }
 
   const persisted = await store.loadActiveTrip();
 
-  assert.equal(store.writes.length, 2);
-  assert.equal(recorder.pendingSamples, 0);
+  assert.equal(recorder.hasUnsavedChanges, false);
   assert.equal(persisted.motionSummary.observedCount, 2);
   assert.deepEqual(
     persisted.streams.gps.map((sample) => sample.timestamp),
-    [1000],
+    [1000, 2000],
   );
+});
+
+test("the motion summary is checkpointed on a slow interval, only when it changed", async () => {
+  const store = createMemoryTripStore();
+  const interval = createFakeInterval();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-checkpoint",
+    deviceId: "d",
+    summaryCheckpointIntervalMs: 10_000,
+    ...interval.options,
+  });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  assert.equal(interval.delayMs, 10_000);
+
+  // Nothing new yet: the checkpoint does not write.
+  await interval.fire();
+  assert.equal(store.writes.length, 1);
+
+  for (let index = 0; index < 300; index += 1) {
+    await recorder.recordMotionSample(quietMotion(index));
+  }
+
+  await interval.fire();
+  assert.equal(store.writes.length, 2);
+  assert.equal((await store.loadActiveTrip()).motionSummary.observedCount, 300);
+
+  await interval.fire();
+  assert.equal(store.writes.length, 2);
+
+  await recorder.recordMotionSample(quietMotion(300));
+  assert.equal(await recorder.checkpoint(), true);
+  assert.equal(await recorder.checkpoint(), false);
+  assert.equal(store.writes.length, 3);
+
+  await recorder.finishTrip();
+  assert.equal(interval.active, false);
+});
+
+test("a continued interrupted Trip resumes summary checkpoints", async () => {
+  const store = createMemoryTripStore({
+    schemaVersion: "2",
+    tripId: "trip-resumed",
+    deviceId: "d",
+    status: "recording",
+    timestamps: { startedAt: "2026-05-19T10:00:00.000Z", finishedAt: null },
+    streams: { gps: [] },
+    motionSummary: createMotionSummary(),
+    comfortEvents: [],
+    confidenceMarkers: [],
+  });
+  const interval = createFakeInterval();
+  const recovery = await recoverInterruptedTrip({ store });
+  const recorder = await recovery.continueTrip(interval.options);
+
+  assert.equal(interval.active, true);
+  await recorder.recordMotionSample(quietMotion(0));
+  await interval.fire();
+
+  assert.equal(store.writes.length, 1);
+  assert.equal((await store.loadActiveTrip()).motionSummary.observedCount, 1);
+});
+
+test("recording status is a cheap counter view including Storage", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-status",
+    deviceId: "d",
+    ...createFakeInterval().options,
+  });
+
+  assert.equal(recorder.recordingStatus(), null);
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recorder.recordMotionSample(quietMotion(0));
+  await recorder.recordGpsSample({ timestamp: 10, latitude: 1, longitude: 2 });
+
+  assert.deepEqual(recorder.recordingStatus(), {
+    status: "recording",
+    motionSamplesObserved: 1,
+    eventSamplesKept: 0,
+    comfortEvents: 0,
+    gpsSamples: 1,
+    storage: "saved",
+  });
+});
+
+test("recording status shows Memory only when storage fell back, and failed when a write throws", async () => {
+  const throwingStorage = createFakeStorage();
+  throwingStorage.setItem = () => {
+    throw new Error("QuotaExceededError");
+  };
+  const memoryOnly = createTripRecorder({
+    store: createLocalStorageTripStore(throwingStorage),
+    createTripId: () => "trip-memory",
+    deviceId: "d",
+    ...createFakeInterval().options,
+  });
+
+  await memoryOnly.startTrip({ mountingMode: "fixed-mount" });
+  assert.equal(memoryOnly.recordingStatus().storage, "memory-only");
+
+  const store = createMemoryTripStore();
+  const failing = createTripRecorder({ store, createTripId: () => "trip-fail", deviceId: "d", ...createFakeInterval().options });
+
+  await failing.startTrip({ mountingMode: "fixed-mount" });
+  store.saveActiveTrip = async () => {
+    throw new Error("disk full");
+  };
+
+  await assert.rejects(failing.recordGpsSample({ timestamp: 1, latitude: 1, longitude: 2 }), /disk full/);
+  assert.equal(failing.recordingStatus().storage, "failed");
 });
 
 test("finishing a Trip keeps full GPS samples and the motion summary, and clears interrupted recovery", async () => {
@@ -173,7 +305,6 @@ test("finishing a Trip keeps full GPS samples and the motion summary, and clears
     now: sequenceClock("2026-05-19T10:00:00.000Z", "2026-05-19T10:12:00.000Z"),
     createTripId: () => "trip-finished",
     deviceId: "device-local",
-    batchSize: 10,
   });
   const gpsSamples = Array.from({ length: 5 }, (_, index) => ({
     timestamp: 1000 * index,
@@ -201,7 +332,6 @@ test("finishing a Trip keeps full GPS samples and the motion summary, and clears
   assert.equal(finished.status, "finished");
   assert.equal(finished.schemaVersion, "2");
   assert.equal(finished.timestamps.finishedAt, "2026-05-19T10:12:00.000Z");
-  assert.equal(recorder.pendingSamples, 0);
   assert.equal(await store.loadActiveTrip(), null);
   assert.deepEqual(stored.streams, { gps: gpsSamples });
   assert.equal(stored.motionSummary.observedCount, 1);
@@ -235,7 +365,7 @@ test("interrupted Trip recovery can continue, finish with existing data, or disc
   assert.equal(recovery.hasInterruptedTrip, true);
   assert.deepEqual(recovery.actions, ["continue", "finish", "discard"]);
 
-  const continued = await recovery.continueTrip({ batchSize: 5 });
+  const continued = await recovery.continueTrip();
   await continued.recordMotionSample({ timestamp: 700, acceleration: { x: 0, y: 0, z: 0 } });
   await continued.recordGpsSample({
     timestamp: 1000,
@@ -523,6 +653,42 @@ function createFakeStorage() {
       values.delete(key);
     },
   };
+}
+
+function quietMotion(index) {
+  return {
+    timestamp: 1_700_000_000_000 + index * 16,
+    acceleration: { x: 0.05, y: -0.1, z: 0.08 },
+    rotationRate: { alpha: 0.2, beta: 0.1, gamma: 0 },
+    intervalMs: 16,
+  };
+}
+
+// Fake setInterval/clearInterval for the recorder's summary checkpoints.
+function createFakeInterval() {
+  let callback = null;
+  const fake = {
+    delayMs: null,
+    get active() {
+      return callback !== null;
+    },
+    async fire() {
+      callback?.();
+      await new Promise((resolve) => setImmediate(resolve));
+    },
+    options: {
+      setInterval(next, delayMs) {
+        callback = next;
+        fake.delayMs = delayMs;
+        return 1;
+      },
+      clearInterval() {
+        callback = null;
+      },
+    },
+  };
+
+  return fake;
 }
 
 function sequenceClock(...timestamps) {

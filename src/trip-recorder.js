@@ -10,7 +10,10 @@ import { createMotionSummary, observeMotionSample } from "./motion-summary.js";
 // captured motion summaries, stored Comfort Events, and Confidence Markers.
 // Ordinary motion readings are not stored.
 export const TRIP_SCHEMA_VERSION = "2";
-const DEFAULT_BATCH_SIZE = 25;
+// While recording, the motion summary is checkpointed on this slow interval
+// so interrupted-Trip recovery has a recent summary. No-event motion readings
+// never write by themselves.
+export const DEFAULT_SUMMARY_CHECKPOINT_INTERVAL_MS = 10_000;
 const STORAGE_PROBE_KEY = "backseat-inspector.storage-probe";
 
 export const STORAGE_UNAVAILABLE_NOTICE =
@@ -26,14 +29,24 @@ export function createTripRecorder({
   createTripId = () => crypto.randomUUID(),
   deviceId,
   schemaVersion = TRIP_SCHEMA_VERSION,
-  batchSize = DEFAULT_BATCH_SIZE,
   initialTrip = null,
+  summaryCheckpointIntervalMs = DEFAULT_SUMMARY_CHECKPOINT_INTERVAL_MS,
+  setInterval: startInterval = (callback, ms) => globalThis.setInterval(callback, ms),
+  clearInterval: stopInterval = (handle) => globalThis.clearInterval(handle),
 } = {}) {
   let activeTrip = initialTrip ? normalizeCompactTrip(clone(initialTrip)) : null;
-  let pendingSamples = 0;
+  // True when the in-memory Trip has changes (only motion summary updates)
+  // that have not been written yet.
+  let hasUnsavedChanges = false;
+  let storageStatus = initialTrip ? describeStorePersistence(store) : null;
+  let checkpointTimer = null;
   // Detector state is not persisted: after recovery it starts fresh and only
   // finalized Comfort Events (and the next event sequence) carry over.
   let detector = createDetector();
+
+  if (activeTrip?.status === "recording") {
+    startSummaryCheckpoints();
+  }
 
   return {
     async startTrip({ mountingMode } = {}) {
@@ -55,14 +68,16 @@ export function createTripRecorder({
         nextComfortEventSequence: 1,
         confidenceMarkers: [],
       };
-      pendingSamples = 0;
       detector = createDetector();
-      await persistActiveTrip(store, activeTrip);
+      await persist();
+      startSummaryCheckpoints();
       return clone(activeTrip);
     },
     // Motion readings are summarized and fed to streaming Comfort Event
     // detection, then dropped. Only Event Motion Detail on finalized Comfort
-    // Events is stored, and a finalized event is persisted right away.
+    // Events is stored, and a finalized event is persisted right away (with
+    // the motion summary). A no-event reading never writes; its summary
+    // update waits for the next write or summary checkpoint.
     async recordMotionSample(sample) {
       ensureRecording(activeTrip);
       observeMotionSample(activeTrip.motionSummary, sample);
@@ -70,14 +85,10 @@ export function createTripRecorder({
 
       if (finalized.length > 0) {
         storeFinalizedComfortEvents(activeTrip, finalized);
-        await persistActiveTrip(store, activeTrip);
-        pendingSamples = 0;
+        await persist();
       } else {
-        pendingSamples += 1;
-        await flushBatchIfReady();
+        hasUnsavedChanges = true;
       }
-
-      return clone(activeTrip.motionSummary);
     },
     async recordGpsSample(sample) {
       ensureRecording(activeTrip);
@@ -91,8 +102,9 @@ export function createTripRecorder({
         }
       }
 
-      pendingSamples += 1;
-      await flushBatchIfReady();
+      // GPS is low frequency and a preserved Trip fact, so every sample is
+      // written promptly for interrupted-Trip recovery.
+      await persist();
       return clone(sample);
     },
     async recordConfidenceMarker(marker) {
@@ -104,18 +116,28 @@ export function createTripRecorder({
       }
 
       activeTrip.confidenceMarkers.push(clone(marker));
-      await persistActiveTrip(store, activeTrip);
-      pendingSamples = 0;
+      await persist();
       return clone(marker);
     },
     async flush() {
       ensureRecording(activeTrip);
-      await persistActiveTrip(store, activeTrip);
-      pendingSamples = 0;
+      await persist();
       return clone(activeTrip);
+    },
+    // Writes the Trip only if it has unsaved changes (the motion summary).
+    // Runs on the summary checkpoint interval and can be called when the page
+    // is hidden. Returns whether a write happened.
+    async checkpoint() {
+      if (activeTrip?.status !== "recording" || !hasUnsavedChanges) {
+        return false;
+      }
+
+      await persist();
+      return true;
     },
     async finishTrip() {
       ensureRecording(activeTrip);
+      stopSummaryCheckpoints();
       // Force-finalize open and pending Comfort Events so recent events are
       // kept; their Event Motion Detail notes an incomplete post window.
       storeFinalizedComfortEvents(activeTrip, detector.finish());
@@ -125,19 +147,72 @@ export function createTripRecorder({
         finishedAt: now(),
       });
       activeTrip = null;
-      pendingSamples = 0;
+      hasUnsavedChanges = false;
       return finishedTrip;
     },
-    get pendingSamples() {
-      return pendingSamples;
+    get hasUnsavedChanges() {
+      return hasUnsavedChanges;
     },
-    get shouldFlushBatch() {
-      return pendingSamples >= batchSize;
+    // Cheap counters for the recording screen; safe to call on every render
+    // tick because it never clones the Trip.
+    recordingStatus() {
+      if (!activeTrip) {
+        return null;
+      }
+
+      return {
+        status: activeTrip.status,
+        motionSamplesObserved: activeTrip.motionSummary?.observedCount ?? 0,
+        eventSamplesKept: activeTrip.motionSummary?.retainedEventSampleCount ?? 0,
+        comfortEvents: activeTrip.comfortEvents.length,
+        gpsSamples: activeTrip.streams.gps.length,
+        storage: storageStatus,
+      };
     },
+    // Full deep copy of the active Trip. Not for per-reading use.
     snapshot() {
       return activeTrip ? clone(activeTrip) : null;
     },
   };
+
+  async function persist() {
+    try {
+      await persistActiveTrip(store, activeTrip);
+    } catch (error) {
+      storageStatus = "failed";
+      throw error;
+    }
+
+    hasUnsavedChanges = false;
+    storageStatus = describeStorePersistence(store);
+  }
+
+  function startSummaryCheckpoints() {
+    stopSummaryCheckpoints();
+
+    if (!(summaryCheckpointIntervalMs > 0)) {
+      return;
+    }
+
+    checkpointTimer = startInterval(() => {
+      if (activeTrip?.status !== "recording" || !hasUnsavedChanges) {
+        return;
+      }
+
+      // The storage status already reflects a failed write.
+      persist().catch(() => {});
+    }, summaryCheckpointIntervalMs);
+    // Never keep a non-browser runtime (such as the test runner) alive.
+    checkpointTimer?.unref?.();
+  }
+
+  function stopSummaryCheckpoints() {
+    if (checkpointTimer !== null && checkpointTimer !== undefined) {
+      stopInterval(checkpointTimer);
+    }
+
+    checkpointTimer = null;
+  }
 
   function createDetector() {
     return createComfortEventDetector({ findSpeedMetersPerSecond: findTripSpeed });
@@ -146,13 +221,13 @@ export function createTripRecorder({
   function findTripSpeed(timestamp) {
     return findNearestSpeedMetersPerSecond(activeTrip?.streams?.gps ?? [], timestamp);
   }
+}
 
-  async function flushBatchIfReady() {
-    if (pendingSamples >= batchSize) {
-      await persistActiveTrip(store, activeTrip);
-      pendingSamples = 0;
-    }
-  }
+// Storage status shown while recording: "saved" after a successful write,
+// "memory-only" when the store fell back to memory (it will not survive a
+// reload), and "failed" (set by the recorder) when a write threw.
+function describeStorePersistence(store) {
+  return store?.persistent === false ? "memory-only" : "saved";
 }
 
 export async function recoverInterruptedTrip({ store, now = () => new Date().toISOString() } = {}) {
@@ -186,13 +261,13 @@ export async function recoverInterruptedTrip({ store, now = () => new Date().toI
     notices,
     trip: clone(interruptedTrip),
     actions: ["continue", "finish", "discard"],
-    async continueTrip({ batchSize = DEFAULT_BATCH_SIZE } = {}) {
+    async continueTrip(recorderOptions = {}) {
       return createTripRecorder({
+        ...recorderOptions,
         store,
         now,
         deviceId: interruptedTrip.deviceId,
         schemaVersion: interruptedTrip.schemaVersion,
-        batchSize,
         initialTrip: interruptedTrip,
       });
     },
@@ -322,6 +397,10 @@ export function createLocalStorageTripStore(storage, keyPrefix = "backseat-inspe
   let staleSchemaCleanupDone = false;
 
   return {
+    // False once storage has fallen back to memory for this page load.
+    get persistent() {
+      return storage.persistent !== false;
+    },
     // Startup cleanup for the schema "2" contract: removes older-schema active
     // and finished Trips once per page load. Other keys (such as the local
     // device id) are left alone. Discarding an interrupted Trip queues a notice

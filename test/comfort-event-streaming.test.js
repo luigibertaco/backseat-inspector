@@ -63,7 +63,7 @@ test("streaming detection and the batch API produce the same Comfort Events from
 
 test("live motion readings become stored Comfort Events with monotonic IDs, persisted when they finalize", async () => {
   const store = createMemoryTripStore();
-  const recorder = createTripRecorder({ store, createTripId: () => "trip-live", deviceId: "d", batchSize: 1_000 });
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-live", deviceId: "d" });
   const motion = mixedEventMotion();
   const gps = mixedEventGps();
 
@@ -74,23 +74,27 @@ test("live motion readings become stored Comfort Events with monotonic IDs, pers
   }
 
   const writeCounts = [];
+  let noEventWrites = 0;
 
   for (const sample of motion) {
-    const before = recorder.snapshot().comfortEvents.length;
+    const before = recorder.recordingStatus().comfortEvents;
     const writesBefore = store.writes.length;
     await recorder.recordMotionSample(sample);
 
-    if (recorder.snapshot().comfortEvents.length > before) {
+    if (recorder.recordingStatus().comfortEvents > before) {
       writeCounts.push(store.writes.length - writesBefore);
+    } else {
+      noEventWrites += store.writes.length - writesBefore;
     }
   }
 
   const persisted = await store.loadActiveTrip();
   const expected = detectComfortEvents({ streams: { motion, gps } });
 
-  // Every finalized event caused an immediate write, with batching far away.
+  // Every finalized event caused an immediate write; no-event readings wrote nothing.
   assert.ok(writeCounts.length >= 5);
   assert.ok(writeCounts.every((count) => count === 1));
+  assert.equal(noEventWrites, 0);
   assert.equal(persisted.streams.motion, undefined);
   assert.deepEqual(
     persisted.comfortEvents.map((event) => event.eventId),

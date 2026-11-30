@@ -1,7 +1,8 @@
-import { createAppShell, formatActionError, renderAppShell } from "./app-shell.js";
+import { createAppShell, formatActionError, renderAppShell, renderRecordingLiveView } from "./app-shell.js";
 import { createComfortReport } from "./comfort-report.js";
 import { createComfortSignal } from "./comfort-signal.js";
 import { createBrowserPermissionFlow, describeMotionBlock } from "./permissions.js";
+import { createRenderScheduler } from "./render-scheduler.js";
 import { createEpochClock } from "./sensor-normalization.js";
 import { createBrowserTripCapture } from "./trip-capture.js";
 import { createTripDatasetExportJson } from "./trip-export.js";
@@ -33,6 +34,11 @@ let capture = null;
 let comfortSignal = null;
 let comfortSignalTimer = null;
 let wakeLock = null;
+// Live recording updates (motion, GPS, Comfort Signal decay, wake lock) go
+// through this scheduler: at most one live render per 250 ms, and it patches
+// only the recording status and panel class (see renderLive).
+const liveRenderScheduler = createRenderScheduler({ render: renderLive });
+let lastLiveStatusHtml = null;
 
 try {
   await refreshTripRecovery();
@@ -69,6 +75,14 @@ if (app) {
     );
   });
 }
+
+// Leaving the page is the likeliest interruption, so checkpoint the motion
+// summary right away instead of waiting for the next summary interval.
+globalThis.document?.addEventListener?.("visibilitychange", () => {
+  if (globalThis.document.visibilityState === "hidden") {
+    recorder?.checkpoint().catch((error) => console.error(error));
+  }
+});
 
 async function runUserAction(control, action) {
   try {
@@ -155,15 +169,53 @@ async function refreshTripRecovery() {
 
 function render() {
   if (app) {
-    app.innerHTML = renderAppShell(shell, permissionFlow.snapshot(), {
-      recovery: tripRecovery,
-      activeTrip,
-      comfortSignal: comfortSignal?.snapshot(),
-      wakeLock: wakeLock?.snapshot(),
-      error: appError,
-      notices: appNotices,
-    });
+    app.innerHTML = renderAppShell(shell, permissionFlow.snapshot(), appRenderState());
     app.querySelector("[aria-pressed='true']")?.focus();
+  }
+
+  // A full render supersedes any pending live render.
+  liveRenderScheduler.cancel();
+  lastLiveStatusHtml = null;
+}
+
+function appRenderState() {
+  return {
+    recovery: tripRecovery,
+    activeTrip,
+    recordingStatus: recorder?.recordingStatus() ?? null,
+    comfortSignal: comfortSignal?.snapshot(),
+    wakeLock: wakeLock?.snapshot(),
+    error: appError,
+    notices: appNotices,
+  };
+}
+
+// Patches the recording screen in place instead of replacing app.innerHTML,
+// so the Finish button keeps its identity and taps are not lost mid-gesture.
+// Does nothing off the recording screen: live updates must not re-render a
+// screen while a user action (such as Start) is still running on it.
+function renderLive() {
+  if (!app || shell.currentScreen.id !== "recording") {
+    return;
+  }
+
+  const panel = app.querySelector(".app-panel");
+  const statusRegion = app.querySelector("[data-region='recording-status']");
+
+  if (!panel || !statusRegion) {
+    render();
+    return;
+  }
+
+  const { panelClass, statusHtml } = renderRecordingLiveView(shell, appRenderState());
+
+  if (panel.className !== panelClass) {
+    panel.className = panelClass;
+  }
+
+  if (statusHtml !== lastLiveStatusHtml) {
+    statusRegion.outerHTML = statusHtml;
+    lastLiveStatusHtml = statusHtml;
   }
 }
 
@@ -172,9 +224,12 @@ async function startTrip() {
     store: tripStore,
     deviceId,
   });
-  activeTrip = await recorder.startTrip({
+  await recorder.startTrip({
     mountingMode: shell.currentMountingMode.id,
   });
+  // While recording, the screen reads recorder.recordingStatus(); the full
+  // Trip is only copied out when the Trip finishes.
+  activeTrip = null;
   comfortSignal = createComfortSignal();
   startComfortSignalDecay();
   await refreshTripRecovery();
@@ -182,7 +237,7 @@ async function startTrip() {
     browser: globalThis,
     recorder,
     clock: epochClock,
-    onSample: updateActiveTrip,
+    onSample: requestLiveRender,
     signal: comfortSignal,
   });
   capture.start();
@@ -193,6 +248,7 @@ async function startTrip() {
 async function finishTrip() {
   capture?.stop();
   capture = null;
+  liveRenderScheduler.cancel();
   stopComfortSignalDecay();
   await releaseWakeLock();
 
@@ -208,7 +264,7 @@ async function finishTrip() {
 
 async function acquireWakeLock() {
   await releaseWakeLock();
-  wakeLock = createBrowserWakeLockController(globalThis, { onChange: render });
+  wakeLock = createBrowserWakeLockController(globalThis, { onChange: requestLiveRender });
   wakeLock.bindVisibilityRecovery();
   await wakeLock.request();
 }
@@ -260,14 +316,14 @@ async function applyTripRecovery(action) {
 
 async function continueInterruptedTrip() {
   recorder = await tripRecovery.continueTrip();
-  activeTrip = recorder.snapshot();
+  activeTrip = null;
   comfortSignal = createComfortSignal();
   startComfortSignalDecay();
   capture = createBrowserTripCapture({
     browser: globalThis,
     recorder,
     clock: epochClock,
-    onSample: updateActiveTrip,
+    onSample: requestLiveRender,
     signal: comfortSignal,
   });
   capture.start();
@@ -283,6 +339,7 @@ async function withCaptureCleanup(begin) {
   } catch (error) {
     capture?.stop();
     capture = null;
+    liveRenderScheduler.cancel();
     recorder = null;
     activeTrip = null;
     comfortSignal = null;
@@ -338,16 +395,15 @@ async function submitTripReview(form) {
   render();
 }
 
-function updateActiveTrip() {
-  activeTrip = recorder?.snapshot() ?? activeTrip;
-  render();
+function requestLiveRender() {
+  liveRenderScheduler.request();
 }
 
 function startComfortSignalDecay() {
   stopComfortSignalDecay();
   comfortSignalTimer = globalThis.setInterval?.(() => {
     comfortSignal?.tick(epochClock.now());
-    render();
+    requestLiveRender();
   }, 250);
 }
 

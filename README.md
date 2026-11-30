@@ -80,13 +80,13 @@ Suggested modules:
 - `permissions`: normalizes browser sensor and location permission behavior.
 - `wake-lock`: requests, releases, and reacquires screen wake lock when possible.
 - `calibration`: derives gravity, noise, initial orientation, confidence, and warnings.
-- `recorder`: coordinates trip state, buffers, and batched writes.
+- `recorder`: coordinates trip state and persistence cadence: GPS samples and finalized Comfort Events are written promptly, the motion summary is checkpointed on a slow interval, and no-event motion readings never write by themselves.
 - `persistence`: isolates IndexedDB or equivalent local storage behavior.
 - `analysis`: converts live motion and GPS readings into derived acceleration, jerk, Comfort Events with Event Motion Detail, and Confidence Markers.
 - `comfort-index`: turns Comfort Events and Confidence Markers into the Comfort Index and classifications.
 - `review`: stores Event Labels and Trip Reviews.
 - `export`: produces deterministic JSON exports.
-- `ui`: orchestrates screens and user interactions without owning the physics logic.
+- `ui`: orchestrates screens and user interactions without owning the physics logic; live recording updates go through a render scheduler (at most one render per 250 ms).
 
 ## Data And Privacy
 
@@ -106,7 +106,8 @@ Recommended coverage:
 - Analysis using synthetic acceleration series for braking, acceleration, turns, vertical impacts, and rough roads.
 - Comfort Index calculation with known Comfort Events and Confidence Markers.
 - Export shape and determinism.
-- Persistence contracts for batched writes, interruption recovery, and finalization.
+- Persistence contracts for write cadence, interruption recovery, and finalization.
+- Render throttling with fake time, separate from persistence cadence.
 - Wake lock support, unavailability, release, and visibility recovery.
 - Comfort Signal smoothing and decay.
 - Core UI flow: permissions, calibration, recording, finishing, reviewing, and exporting.
