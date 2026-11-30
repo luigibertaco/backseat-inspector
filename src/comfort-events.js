@@ -324,12 +324,10 @@ export function createComfortEventDetector({
   const ring = [];
   const pending = [];
   const signal = createFilteredSignal();
+  // One handler per event family, in detection order: events created by the
+  // same reading are queued (and therefore finalized) in this order.
+  const handlers = createSegmentHandlers();
   let lastTimestamp = null;
-  let brakingSegment = null;
-  let accelerationSegment = null;
-  let turnSegment = null;
-  let abruptLateralSegment = null;
-  let verticalSegment = null;
 
   return {
     push(sample) {
@@ -337,109 +335,23 @@ export function createComfortEventDetector({
         return [];
       }
 
-      for (const pendingEvent of pending) {
-        observePostSample(pendingEvent, sample);
-      }
+      observePendingPostSample(sample);
 
-      const timestamp = sample.timestamp;
-
-      if (!Number.isFinite(timestamp) || (lastTimestamp !== null && timestamp <= lastTimestamp)) {
+      if (!advancesTimestamp(sample.timestamp)) {
         return drainFinalized();
       }
 
-      const created = [];
+      const created = resetAcrossGap(sample.timestamp);
 
-      if (lastTimestamp !== null && timestamp - lastTimestamp > FILTER.resetGapMs) {
-        // Never filter or extend a segment across a recording gap.
-        closeOpenSegments(created);
-        signal.reset();
-      }
-
-      lastTimestamp = timestamp;
-
-      // All detection runs on filtered vehicle-frame values; Event Motion
-      // Detail keeps the device-frame readings as raw evidence.
-      const filtered = signal.update(timestamp, toVehicle(sample.acceleration ?? null));
-      const longitudinalJerk = signal.slope("longitudinal", JERK_WINDOW_MS);
-      const lateralJerk = signal.slope("lateral", JERK_WINDOW_MS);
-      const verticalJerk = signal.slope("vertical", JERK_WINDOW_MS);
-      const abruptLateralDelta = signal.delta("abruptLateral", ABRUPT_LATERAL.deltaWindowMs);
-      const abruptLateralJerk = signal.strongestSlopeWithin(
-        "abruptLateral",
-        JERK_WINDOW_MS,
-        ABRUPT_LATERAL.deltaWindowMs,
-        Math.sign(abruptLateralDelta),
-      );
-
-      if (
-        Number.isFinite(abruptLateralDelta) &&
-        Number.isFinite(abruptLateralJerk) &&
-        Math.abs(abruptLateralDelta) >= ABRUPT_LATERAL.deltaThresholdMetersPerSecondSquared &&
-        Math.abs(abruptLateralJerk) >= ABRUPT_LATERAL.jerkThresholdMetersPerSecondCubed
-      ) {
-        abruptLateralSegment = appendSample(
-          ring,
-          abruptLateralSegment,
-          sample,
-          abruptLateralDelta,
-          abruptLateralJerk,
-          strongestAbs,
-        );
-      } else if (abruptLateralSegment) {
-        pushIfCreated(created, closeAbruptLateralSegment(abruptLateralSegment));
-        abruptLateralSegment = null;
-      }
-
-      const { longitudinal, lateral, vertical } = filtered;
-
-      if (Number.isFinite(longitudinal) && longitudinal <= HARD_BRAKING.thresholdMetersPerSecondSquared) {
-        brakingSegment = appendSample(ring, brakingSegment, sample, longitudinal, longitudinalJerk, Math.min);
-      } else if (brakingSegment) {
-        pushIfCreated(created, closeBrakingSegment(brakingSegment));
-        brakingSegment = null;
-      }
-
-      if (Number.isFinite(longitudinal) && longitudinal >= STRONG_ACCELERATION.thresholdMetersPerSecondSquared) {
-        accelerationSegment = appendSample(ring, accelerationSegment, sample, longitudinal, longitudinalJerk, Math.max);
-      } else if (accelerationSegment) {
-        pushIfCreated(created, closeAccelerationSegment(accelerationSegment));
-        accelerationSegment = null;
-      }
-
-      if (Number.isFinite(lateral) && Math.abs(lateral) >= UNCOMFORTABLE_TURN.thresholdMetersPerSecondSquared) {
-        turnSegment = appendSample(ring, turnSegment, sample, lateral, lateralJerk, strongestAbs);
-      } else if (turnSegment) {
-        pushIfCreated(created, closeTurnSegment(turnSegment));
-        turnSegment = null;
-      }
-
-      // A vertical segment survives quieter readings for up to bridgeGapMs.
-      if (verticalSegment && timestamp - verticalSegment.endedAtMs > ROUGH_ROAD.bridgeGapMs) {
-        pushIfCreated(created, closeVerticalSegment(verticalSegment, ring));
-        verticalSegment = null;
-      }
-
-      if (Number.isFinite(vertical) && Math.abs(vertical) >= ROUGH_ROAD.thresholdMetersPerSecondSquared) {
-        verticalSegment = appendSample(ring, verticalSegment, sample, vertical, verticalJerk, strongestAbs);
-      }
-
-      for (const pendingEvent of created) {
-        observePostSample(pendingEvent, sample);
-        pending.push(pendingEvent);
-      }
-
-      ring.push(sample);
-
-      if (ring.length > PRE_EVENT_RING_CAPACITY) {
-        ring.shift();
-      }
-
+      lastTimestamp = sample.timestamp;
+      created.push(...detectSegments(sample, readSignals(sample)));
+      queueCreated(created, sample);
+      rememberInRing(sample);
       return drainFinalized();
     },
     finish() {
-      const created = [];
+      const created = closeOpenSegments();
 
-      closeOpenSegments(created);
       pending.push(...created);
 
       const finalized = pending
@@ -454,13 +366,7 @@ export function createComfortEventDetector({
     // Motion readings currently held in memory (ring buffer, open segments,
     // and pending events). Exposed so tests can prove memory stays bounded.
     get bufferedSampleCount() {
-      const segments = [
-        abruptLateralSegment,
-        brakingSegment,
-        accelerationSegment,
-        turnSegment,
-        verticalSegment,
-      ].filter(Boolean);
+      const segments = handlers.map((handler) => handler.segment).filter(Boolean);
 
       return (
         ring.length +
@@ -477,29 +383,95 @@ export function createComfortEventDetector({
     },
   };
 
-  // Closes every open segment in detection order (same order as `push`).
-  function closeOpenSegments(created) {
-    if (abruptLateralSegment) {
-      pushIfCreated(created, closeAbruptLateralSegment(abruptLateralSegment));
+  // Every reading (even one not used for detection) can belong to the post
+  // window of an already pending event.
+  function observePendingPostSample(sample) {
+    for (const pendingEvent of pending) {
+      observePostSample(pendingEvent, sample);
     }
-    if (brakingSegment) {
-      pushIfCreated(created, closeBrakingSegment(brakingSegment));
-    }
-    if (accelerationSegment) {
-      pushIfCreated(created, closeAccelerationSegment(accelerationSegment));
-    }
-    if (turnSegment) {
-      pushIfCreated(created, closeTurnSegment(turnSegment));
-    }
-    if (verticalSegment) {
-      pushIfCreated(created, closeVerticalSegment(verticalSegment, ring));
+  }
+
+  // Readings without a finite timestamp, or whose timestamp does not
+  // advance, are not used for detection.
+  function advancesTimestamp(timestamp) {
+    return Number.isFinite(timestamp) && (lastTimestamp === null || timestamp > lastTimestamp);
+  }
+
+  // Never filter or extend a segment across a recording gap: returns the
+  // events created by closing the open segments (empty without a gap).
+  function resetAcrossGap(timestamp) {
+    if (lastTimestamp === null || timestamp - lastTimestamp <= FILTER.resetGapMs) {
+      return [];
     }
 
-    abruptLateralSegment = null;
-    brakingSegment = null;
-    accelerationSegment = null;
-    turnSegment = null;
-    verticalSegment = null;
+    const created = closeOpenSegments();
+
+    signal.reset();
+    return created;
+  }
+
+  // All detection runs on filtered vehicle-frame values; Event Motion Detail
+  // keeps the device-frame readings as raw evidence. Every slope is computed
+  // on every reading because windowed lookups reuse the cached history values.
+  function readSignals(sample) {
+    const filtered = signal.update(sample.timestamp, toVehicle(sample.acceleration ?? null));
+    const longitudinalJerk = signal.slope("longitudinal", JERK_WINDOW_MS);
+    const lateralJerk = signal.slope("lateral", JERK_WINDOW_MS);
+    const verticalJerk = signal.slope("vertical", JERK_WINDOW_MS);
+    const abruptLateralDelta = signal.delta("abruptLateral", ABRUPT_LATERAL.deltaWindowMs);
+    const abruptLateralJerk = signal.strongestSlopeWithin(
+      "abruptLateral",
+      JERK_WINDOW_MS,
+      ABRUPT_LATERAL.deltaWindowMs,
+      Math.sign(abruptLateralDelta),
+    );
+
+    return {
+      longitudinal: filtered.longitudinal,
+      lateral: filtered.lateral,
+      vertical: filtered.vertical,
+      longitudinalJerk,
+      lateralJerk,
+      verticalJerk,
+      abruptLateralDelta,
+      abruptLateralJerk,
+    };
+  }
+
+  function detectSegments(sample, readings) {
+    const created = [];
+
+    for (const handler of handlers) {
+      pushIfCreated(created, handler.observe(ring, sample, readings));
+    }
+
+    return created;
+  }
+
+  function queueCreated(created, sample) {
+    for (const pendingEvent of created) {
+      observePostSample(pendingEvent, sample);
+      pending.push(pendingEvent);
+    }
+  }
+
+  function rememberInRing(sample) {
+    ring.push(sample);
+
+    if (ring.length > PRE_EVENT_RING_CAPACITY) {
+      ring.shift();
+    }
+  }
+
+  // Closes every open segment in detection order (same order as `push`).
+  function closeOpenSegments() {
+    const created = [];
+
+    for (const handler of handlers) {
+      pushIfCreated(created, handler.close(ring));
+    }
+
+    return created;
   }
 
   // Finalize in detection order so streaming and batch detection emit the
@@ -521,26 +493,125 @@ function pushIfCreated(created, pendingEvent) {
   }
 }
 
-function closeAbruptLateralSegment(segment) {
-  return pendingFromSegment(segment, createAbruptLateralEvent);
+/**
+ * The per-family segment handlers in detection order. Each owns its open
+ * segment: `observe(ring, sample, readings)` extends, opens, or closes it and
+ * returns the pending event it created (or null); `close(ring)` closes it
+ * unconditionally; `segment` exposes it for memory accounting.
+ */
+function createSegmentHandlers() {
+  return [
+    createAbruptLateralHandler(),
+    createSustainedSegmentHandler({
+      select: (readings) => [readings.longitudinal, readings.longitudinalJerk],
+      isPast: (value) => value <= HARD_BRAKING.thresholdMetersPerSecondSquared,
+      comparePeak: Math.min,
+      minDurationMs: HARD_BRAKING.minDurationMs,
+      createEvent: createHardBrakingEvent,
+    }),
+    createSustainedSegmentHandler({
+      select: (readings) => [readings.longitudinal, readings.longitudinalJerk],
+      isPast: (value) => value >= STRONG_ACCELERATION.thresholdMetersPerSecondSquared,
+      comparePeak: Math.max,
+      minDurationMs: STRONG_ACCELERATION.minDurationMs,
+      createEvent: createStrongAccelerationEvent,
+    }),
+    createSustainedSegmentHandler({
+      select: (readings) => [readings.lateral, readings.lateralJerk],
+      isPast: (value) => Math.abs(value) >= UNCOMFORTABLE_TURN.thresholdMetersPerSecondSquared,
+      comparePeak: strongestAbs,
+      minDurationMs: UNCOMFORTABLE_TURN.minDurationMs,
+      createEvent: createUncomfortableTurnEvent,
+    }),
+    createVerticalHandler(),
+  ];
 }
 
-function closeBrakingSegment(segment) {
-  return meetsMinDuration(segment, HARD_BRAKING.minDurationMs)
-    ? pendingFromSegment(segment, createHardBrakingEvent)
-    : null;
+/**
+ * Open/extend/close tracker shared by every family whose segment lasts
+ * exactly as long as its readings stay active. `close(segment, ring)` turns a
+ * closed segment into a pending event, or null to drop it.
+ */
+function createSegmentTracker({ select, isActive, comparePeak, close }) {
+  let segment = null;
+
+  return {
+    get segment() {
+      return segment;
+    },
+    observe(ring, sample, readings) {
+      const [value, jerk] = select(readings);
+
+      if (!isActive(value, jerk)) {
+        return this.close(ring);
+      }
+
+      segment = appendSample(ring, segment, sample, value, jerk, comparePeak);
+      return null;
+    },
+    close(ring) {
+      const closed = segment ? close(segment, ring) : null;
+
+      segment = null;
+      return closed;
+    },
+  };
 }
 
-function closeAccelerationSegment(segment) {
-  return meetsMinDuration(segment, STRONG_ACCELERATION.minDurationMs)
-    ? pendingFromSegment(segment, createStrongAccelerationEvent)
-    : null;
+// Hard braking, strong acceleration, and uncomfortable turns: segments
+// shorter than the family's minimum duration are dropped with their detail.
+function createSustainedSegmentHandler({ select, isPast, comparePeak, minDurationMs, createEvent }) {
+  return createSegmentTracker({
+    select,
+    isActive: (value) => Number.isFinite(value) && isPast(value),
+    comparePeak,
+    close: (segment) => (meetsMinDuration(segment, minDurationMs) ? pendingFromSegment(segment, createEvent) : null),
+  });
 }
 
-function closeTurnSegment(segment) {
-  return meetsMinDuration(segment, UNCOMFORTABLE_TURN.minDurationMs)
-    ? pendingFromSegment(segment, createUncomfortableTurnEvent)
-    : null;
+// Abrupt lateral variation: both the windowed lateral delta and the
+// strongest same-direction jerk within that window must reach their
+// thresholds. There is no minimum duration.
+function createAbruptLateralHandler() {
+  return createSegmentTracker({
+    select: (readings) => [readings.abruptLateralDelta, readings.abruptLateralJerk],
+    isActive: (delta, jerk) =>
+      Number.isFinite(delta) &&
+      Number.isFinite(jerk) &&
+      Math.abs(delta) >= ABRUPT_LATERAL.deltaThresholdMetersPerSecondSquared &&
+      Math.abs(jerk) >= ABRUPT_LATERAL.jerkThresholdMetersPerSecondCubed,
+    comparePeak: strongestAbs,
+    close: (segment) => pendingFromSegment(segment, createAbruptLateralEvent),
+  });
+}
+
+// Vertical impacts and rough road: a vertical segment survives quieter
+// readings for up to bridgeGapMs, because a filtered vibration crosses zero
+// between its peaks. It closes (before this reading is considered) once the
+// gap since its last contributing reading exceeds that.
+function createVerticalHandler() {
+  let segment = null;
+
+  return {
+    get segment() {
+      return segment;
+    },
+    observe(ring, sample, { vertical, verticalJerk }) {
+      const closed = segment && sample.timestamp - segment.endedAtMs > ROUGH_ROAD.bridgeGapMs ? this.close(ring) : null;
+
+      if (Number.isFinite(vertical) && Math.abs(vertical) >= ROUGH_ROAD.thresholdMetersPerSecondSquared) {
+        segment = appendSample(ring, segment, sample, vertical, verticalJerk, strongestAbs);
+      }
+
+      return closed;
+    },
+    close(ring) {
+      const closed = segment ? closeVerticalSegment(segment, ring) : null;
+
+      segment = null;
+      return closed;
+    },
+  };
 }
 
 // A closed vertical segment becomes a Comfort Event only when it is a
@@ -835,50 +906,69 @@ export function countEventMotionDetailSamples(event) {
 // `value` is the filtered signal checked against the threshold and `jerk`
 // its windowed jerk (null while the window is not yet covered).
 function appendSample(ring, segment, sample, value, jerk, comparePeak) {
-  const peak = segment ? comparePeak(segment.peak, value) : value;
-  const peakUpdated = !segment || peak === value;
-  const peakJerk = updatePeakJerk(segment?.peakJerk, jerk);
-  const peakJerkUpdated = Number.isFinite(jerk) && peakJerk === jerk && peakJerk !== segment?.peakJerk;
   const index = segment?.sampleCount ?? 0;
   const entry = { index, sample };
-  const next = segment ?? {
-    pre: snapshotPreWindow(ring, sample),
+  const next = segment ?? openSegment(ring, entry);
+
+  next.endedAtMs = sample.timestamp;
+  next.sampleCount = index + 1;
+  trackPeak(next, segment, entry, value, comparePeak);
+  trackPeakJerk(next, entry, jerk);
+  next.last = entry;
+  addToSpacedReservoir(next, entry);
+  return next;
+}
+
+function openSegment(ring, entry) {
+  return {
+    pre: snapshotPreWindow(ring, entry.sample),
     first: entry,
     spaced: [],
     stride: 1,
     peakEntry: null,
     peakJerkEntry: null,
+    startedAtMs: entry.sample.timestamp,
+    peakJerk: undefined,
   };
+}
 
-  next.startedAtMs = segment?.startedAtMs ?? sample.timestamp;
-  next.endedAtMs = sample.timestamp;
-  next.sampleCount = index + 1;
+// `previous` is the segment before this reading (null for a new segment).
+function trackPeak(next, previous, entry, value, comparePeak) {
+  const peak = previous ? comparePeak(previous.peak, value) : value;
+
   next.peak = peak;
-  next.peakAtMs = peakUpdated ? sample.timestamp : segment.peakAtMs;
-  next.peakJerk = peakJerk;
-  next.last = entry;
 
-  if (peakUpdated) {
+  if (!previous || peak === value) {
+    next.peakAtMs = entry.sample.timestamp;
     next.peakEntry = entry;
   }
+}
 
-  if (peakJerkUpdated) {
-    next.peakJerkEntry = entry;
+function trackPeakJerk(segment, entry, jerk) {
+  const previousPeakJerk = segment.peakJerk;
+  const peakJerk = updatePeakJerk(previousPeakJerk, jerk);
+
+  segment.peakJerk = peakJerk;
+
+  if (Number.isFinite(jerk) && peakJerk === jerk && peakJerk !== previousPeakJerk) {
+    segment.peakJerkEntry = entry;
+  }
+}
+
+// Evenly spaced reservoir: keep every `stride`-th reading and double the
+// stride whenever it outgrows twice the during-event cap, so it always holds
+// enough readings to fill the cap but never grows with segment length.
+function addToSpacedReservoir(segment, entry) {
+  if (entry.index % segment.stride !== 0) {
+    return;
   }
 
-  // Evenly spaced reservoir: keep every `stride`-th reading and double the
-  // stride whenever it outgrows twice the during-event cap, so it always holds
-  // enough readings to fill the cap but never grows with segment length.
-  if (index % next.stride === 0) {
-    next.spaced.push(entry);
+  segment.spaced.push(entry);
 
-    if (next.spaced.length > EVENT_MOTION_DETAIL_LIMITS.duringSampleCap * 2) {
-      next.stride *= 2;
-      next.spaced = next.spaced.filter((spacedEntry) => spacedEntry.index % next.stride === 0);
-    }
+  if (segment.spaced.length > EVENT_MOTION_DETAIL_LIMITS.duringSampleCap * 2) {
+    segment.stride *= 2;
+    segment.spaced = segment.spaced.filter((spacedEntry) => spacedEntry.index % segment.stride === 0);
   }
-
-  return next;
 }
 
 function countSegmentDetail(segment) {
