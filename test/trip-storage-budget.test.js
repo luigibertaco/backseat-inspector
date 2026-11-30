@@ -8,6 +8,7 @@ import {
   createResilientStorage,
   createTripRecorder,
   recoverInterruptedTrip,
+  saveTripReview,
 } from "../src/trip-recorder.js";
 import {
   ACTIVE_TRIP_BUDGET_CHARS,
@@ -31,7 +32,12 @@ test("a Trip within budget is left untouched", () => {
   const result = enforceTripStorageBudget(trip, { budgetChars: measureTripSize(trip) });
 
   assert.deepEqual(trip, before);
-  assert.deepEqual(result, { sizeChars: measureTripSize(trip), withinBudget: true, reducedEventIds: [] });
+  assert.deepEqual(result, {
+    sizeChars: measureTripSize(trip),
+    withinBudget: true,
+    reducedEventIds: [],
+    json: JSON.stringify(trip),
+  });
 });
 
 test("storage pressure reduces Event Motion Detail of the oldest events first, keeping report facts", () => {
@@ -401,6 +407,98 @@ test("finishing an interrupted Trip from recovery also survives a failed save", 
   assert.equal(finished.status, "finished");
   assert.equal(finished.timestamps.finishedAt, "2026-05-19T11:00:00.000Z");
   assert.deepEqual(finished.confidenceMarkers.map((marker) => marker.type), ["storage-persistence-failed"]);
+});
+
+test("a Trip Review can be saved after a failed final save, kept in memory with the marker", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-review-fail", deviceId: "d", ...noTimers() });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  store.saveTrip = async () => {
+    throw new Error("QuotaExceededError");
+  };
+  const finished = await recorder.finishTrip();
+  const review = { tripId: "trip-review-fail", eventLabels: [], overall: { perceivedComfort: "smooth" } };
+
+  const reviewed = await saveTripReview({ store, trip: finished, review });
+
+  assert.deepEqual(reviewed.tripReview, review);
+  assert.deepEqual(reviewed.confidenceMarkers.map((marker) => marker.type), ["storage-persistence-failed"]);
+  assert.equal(finished.tripReview, undefined, "the given Trip is not mutated");
+  // The last good active copy is still kept for recovery.
+  assert.equal((await store.loadActiveTrip()).tripId, "trip-review-fail");
+});
+
+test("a Trip Review saved from the in-memory Trip persists it once storage works again", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-review-ok", deviceId: "d", ...noTimers() });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  const saveTrip = store.saveTrip;
+  store.saveTrip = async () => {
+    throw new Error("QuotaExceededError");
+  };
+  const finished = await recorder.finishTrip();
+  store.saveTrip = saveTrip;
+  const review = { tripId: "trip-review-ok", eventLabels: [], overall: {} };
+
+  const reviewed = await saveTripReview({ store, trip: finished, review });
+  const stored = await store.loadTrip("trip-review-ok");
+
+  assert.deepEqual(stored, reviewed);
+  assert.deepEqual(stored.tripReview, review);
+  // Now that the finished Trip is saved, its leftover active copy is cleared.
+  assert.equal(await store.loadActiveTrip(), null);
+});
+
+test("a Trip Review save leaves another Trip's active copy alone", async () => {
+  const store = createMemoryTripStore();
+
+  await store.saveActiveTrip({ tripId: "other", status: "recording" });
+  const trip = { ...tripWithEvents(1, 3), status: "finished" };
+  const reviewed = await saveTripReview({ store, trip, review: { tripId: "trip", eventLabels: [] } });
+
+  assert.equal((await store.loadTrip("trip")).tripReview.tripId, "trip");
+  assert.equal(reviewed.tripReview.tripId, "trip");
+  assert.equal((await store.loadActiveTrip()).tripId, "other");
+});
+
+test("each Trip write serializes the Trip only once", async () => {
+  const backing = new Map();
+  const store = createLocalStorageTripStore({
+    getItem: (key) => backing.get(key) ?? null,
+    setItem: (key, value) => backing.set(key, String(value)),
+    removeItem: (key) => backing.delete(key),
+  });
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-once", deviceId: "d", ...noTimers() });
+  const stringify = JSON.stringify;
+  let tripSerializations = 0;
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  JSON.stringify = function (value, ...rest) {
+    if (value?.tripId === "trip-once" && value?.streams) {
+      tripSerializations += 1;
+    }
+    return stringify.call(this, value, ...rest);
+  };
+
+  try {
+    await recorder.recordGpsSample(gpsSample(1));
+    assert.equal(tripSerializations, 1, "active Trip write");
+
+    tripSerializations = 0;
+    const finished = await recorder.finishTrip();
+    assert.equal(tripSerializations, 1, "final save");
+
+    tripSerializations = 0;
+    await saveTripReview({ store, trip: finished, review: { tripId: "trip-once", eventLabels: [] } });
+    assert.equal(tripSerializations, 1, "Trip Review save");
+  } finally {
+    JSON.stringify = stringify;
+  }
+
+  assert.equal(JSON.parse(backing.get("backseat-inspector.trip.finished.trip-once")).tripReview.tripId, "trip-once");
+  assert.equal(JSON.parse(backing.get("backseat-inspector.trip.finished.trip-once")).streams.gps.length, 1);
 });
 
 function tripWithEvents(eventCount, samplesPerWindow) {

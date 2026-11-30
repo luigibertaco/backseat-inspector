@@ -263,7 +263,7 @@ export function createTripRecorder({
     const wasPersistent = store?.persistent !== false;
 
     try {
-      await persistActiveTrip(store, trip);
+      await persistActiveTrip(store, trip, budget.json);
     } catch (error) {
       lastWriteOutcome = "failed";
       hasUnsavedChanges = true;
@@ -595,6 +595,14 @@ export function createLocalStorageTripStore(storage, keyPrefix = "backseat-inspe
       storage.setItem(activeTripKey(keyPrefix), JSON.stringify(trip));
       return clone(trip);
     },
+    // Pre-serialized variants: the recorder already has the Trip JSON from
+    // its storage-budget check, so it is not serialized twice per write.
+    async saveActiveTripJson(json) {
+      storage.setItem(activeTripKey(keyPrefix), json);
+    },
+    async saveTripJson(tripId, json) {
+      storage.setItem(tripKey(keyPrefix, tripId), json);
+    },
     async loadActiveTrip() {
       return readJson(storage, activeTripKey(keyPrefix), notices);
     },
@@ -614,25 +622,31 @@ export function createLocalStorageTripStore(storage, keyPrefix = "backseat-inspe
   };
 }
 
-export async function saveTripReview({ store, tripId, review } = {}) {
-  if (!store?.loadTrip || !store?.saveTrip) {
+// Attaches a Trip Review to a finished Trip and attempts to save it.
+//
+// Pass the finished Trip the Comfort Report was built from as `trip` (the app
+// does): it may exist only in memory when the final save failed, so the review
+// is attached to it, held to the storage budget, and saved best-effort. A
+// failed save never rejects; the returned Trip carries the review and a
+// `storage-persistence-failed` marker. Passing only `tripId` loads the
+// finished Trip from the store instead.
+export async function saveTripReview({ store, trip: givenTrip = null, tripId = givenTrip?.tripId, review } = {}) {
+  if (!store?.saveTrip || (!givenTrip && !store?.loadTrip)) {
     throw new Error("Trip Review persistence requires a store with loadTrip() and saveTrip().");
   }
 
-  if (!tripId || review?.tripId !== tripId) {
+  if (!tripId || review?.tripId !== tripId || (givenTrip && givenTrip.tripId !== tripId)) {
     throw new Error("Trip Review must belong to the same Trip before it can be saved.");
   }
 
-  const trip = await store.loadTrip(tripId);
+  const trip = givenTrip ? clone(givenTrip) : await store.loadTrip(tripId);
 
   if (!trip || trip.status !== "finished") {
     throw new Error("Trip Review can only be saved for a finished Trip.");
   }
 
-  return store.saveTrip({
-    ...clone(trip),
-    tripReview: clone(review),
-  });
+  trip.tripReview = clone(review);
+  return persistFinishedTrip({ store, trip, clearActiveOnlyIfSameTrip: true });
 }
 
 export function getOrCreateLocalDeviceId(
@@ -662,12 +676,28 @@ export function getOrCreateLocalDeviceId(
   return deviceId;
 }
 
-async function persistActiveTrip(store, trip) {
+// `json` is the Trip's JSON from the budget check; stores that accept a
+// pre-serialized Trip get it, others (such as the memory store) get the Trip.
+async function persistActiveTrip(store, trip, json) {
+  if (typeof store?.saveActiveTripJson === "function") {
+    await store.saveActiveTripJson(json);
+    return;
+  }
+
   if (!store?.saveActiveTrip) {
     throw new Error("Trip recorder requires a store with saveActiveTrip().");
   }
 
   await store.saveActiveTrip(trip);
+}
+
+async function persistTrip(store, trip, json) {
+  if (typeof store?.saveTripJson === "function") {
+    await store.saveTripJson(trip.tripId, json);
+    return;
+  }
+
+  await store.saveTrip(trip);
 }
 
 // Final persistence for a finished Trip (mutated in place, then returned as a
@@ -676,7 +706,15 @@ async function persistActiveTrip(store, trip) {
 // `storage-persistence-failed` Confidence Marker. When the finished Trip could
 // not be saved, the stored active Trip is left in place so its last good copy
 // can still be recovered after a reload.
-async function persistFinishedTrip({ store, trip, nowMs = () => Date.now() }) {
+//
+// With `clearActiveOnlyIfSameTrip` (Trip Review saves), the stored active Trip
+// is cleared only if it is this Trip's leftover copy.
+async function persistFinishedTrip({
+  store,
+  trip,
+  nowMs = () => Date.now(),
+  clearActiveOnlyIfSameTrip = false,
+}) {
   const budget = holdTripToBudget(trip, nowMs);
 
   if (!budget.withinBudget) {
@@ -687,7 +725,7 @@ async function persistFinishedTrip({ store, trip, nowMs = () => Date.now() }) {
   const wasPersistent = store?.persistent !== false;
 
   try {
-    await store.saveTrip(trip);
+    await persistTrip(store, trip, budget.json);
   } catch {
     addConfidenceMarker(trip, createStoragePersistenceFailedMarker({ startedAtMs: nowMs() }));
     return clone(trip);
@@ -705,7 +743,9 @@ async function persistFinishedTrip({ store, trip, nowMs = () => Date.now() }) {
   }
 
   try {
-    await store.clearActiveTrip();
+    if (!clearActiveOnlyIfSameTrip || (await store.loadActiveTrip?.())?.tripId === trip.tripId) {
+      await store.clearActiveTrip?.();
+    }
   } catch {
     // The finished Trip is saved; a leftover active copy only means recovery
     // may offer it again, where it can be discarded.
@@ -716,17 +756,20 @@ async function persistFinishedTrip({ store, trip, nowMs = () => Date.now() }) {
 
 // Trims Event Motion Detail to the active Trip budget and, when it did, adds
 // one `event-detail-reduced` marker (re-checking the budget with it included).
+// The returned `json` is the Trip's JSON to write: in the usual case (no
+// reduction) it is the one serialization made for the size check.
 function holdTripToBudget(trip, nowMs) {
-  const budget = enforceTripStorageBudget(trip);
+  let budget = enforceTripStorageBudget(trip);
 
   if (
     budget.reducedEventIds.length > 0 &&
     addConfidenceMarker(trip, createEventDetailReducedMarker({ startedAtMs: nowMs() }))
   ) {
-    return enforceTripStorageBudget(trip);
+    budget = enforceTripStorageBudget(trip);
   }
 
-  return budget;
+  // Only after a reduction (rare) is the trimmed Trip serialized again.
+  return budget.json === null ? { ...budget, json: JSON.stringify(trip) } : budget;
 }
 
 // Adds a Confidence Marker unless the Trip already has one of that type.

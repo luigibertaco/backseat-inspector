@@ -408,9 +408,11 @@ async function submitTripReview(form) {
     formData: new FormData(form),
   });
 
+  // Saves from the in-memory finished Trip, so a Trip whose final save failed
+  // can still be reviewed; a failed save keeps the review in memory.
   activeTrip = await saveTripReview({
     store: tripStore,
-    tripId: activeTrip.tripId,
+    trip: activeTrip,
     review,
   });
 

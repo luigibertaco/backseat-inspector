@@ -36,8 +36,15 @@ export function isTripSizeTight(sizeChars) {
  * once no detail is left, `withinBudget` is false and the caller must surface
  * a persistence failure rather than delete report facts.
  */
-export function enforceTripStorageBudget(trip, { budgetChars = ACTIVE_TRIP_BUDGET_CHARS } = {}) {
-  let sizeChars = measureTripSize(trip);
+//
+// Pass `json` when the caller already serialized the Trip. The result carries
+// `json` (the Trip's JSON) when nothing was reduced, so the caller can write
+// that string instead of serializing again; it is null after a reduction.
+export function enforceTripStorageBudget(
+  trip,
+  { budgetChars = ACTIVE_TRIP_BUDGET_CHARS, json = JSON.stringify(trip) } = {},
+) {
+  let sizeChars = json.length;
   const reducedEventIds = new Set();
   const events = Array.isArray(trip?.comfortEvents) ? trip.comfortEvents : [];
 
@@ -60,6 +67,7 @@ export function enforceTripStorageBudget(trip, { budgetChars = ACTIVE_TRIP_BUDGE
     sizeChars,
     withinBudget: sizeChars <= budgetChars,
     reducedEventIds: [...reducedEventIds],
+    json: reducedEventIds.size === 0 ? json : null,
   };
 }
 
