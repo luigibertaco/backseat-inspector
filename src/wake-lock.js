@@ -9,9 +9,13 @@ export function createWakeLockController({
 } = {}) {
   let state = wakeLock?.request ? RELEASED : UNAVAILABLE;
   let sentinel = null;
+  let wanted = false;
+  let visibilityListener = null;
 
   return {
     async request() {
+      wanted = true;
+
       if (!wakeLock?.request) {
         state = UNAVAILABLE;
         notifyChange();
@@ -19,9 +23,21 @@ export function createWakeLockController({
       }
 
       try {
-        sentinel = await wakeLock.request("screen");
+        const requested = await wakeLock.request("screen");
+
+        if (!wanted) {
+          await requested?.release?.();
+          return this.snapshot();
+        }
+
+        sentinel = requested;
         state = ACTIVE;
-        sentinel.addEventListener?.("release", () => {
+        requested.addEventListener?.("release", () => {
+          if (sentinel !== requested) {
+            return;
+          }
+
+          sentinel = null;
           state = RELEASED;
           notifyChange();
         });
@@ -33,17 +49,35 @@ export function createWakeLockController({
       return this.snapshot();
     },
     bindVisibilityRecovery() {
-      document?.addEventListener?.("visibilitychange", () => this.recoverIfVisible());
+      if (visibilityListener || !document?.addEventListener) {
+        return;
+      }
+
+      visibilityListener = () => this.recoverIfVisible();
+      document.addEventListener("visibilitychange", visibilityListener);
+    },
+    unbindVisibilityRecovery() {
+      if (!visibilityListener) {
+        return;
+      }
+
+      document?.removeEventListener?.("visibilitychange", visibilityListener);
+      visibilityListener = null;
     },
     async recoverIfVisible() {
-      if (document?.visibilityState === "visible" && state === RELEASED) {
+      if (wanted && document?.visibilityState === "visible" && state === RELEASED) {
         return this.request();
       }
 
       return this.snapshot();
     },
     async release() {
-      await sentinel?.release?.();
+      wanted = false;
+      this.unbindVisibilityRecovery();
+      const released = sentinel;
+      sentinel = null;
+      await released?.release?.();
+
       state = RELEASED;
       notifyChange();
       return this.snapshot();

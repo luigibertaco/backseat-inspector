@@ -122,9 +122,7 @@ async function startTrip() {
   tripRecovery = await recoverInterruptedTrip({ store: tripStore });
   capture = createBrowserTripCapture(globalThis, recorder, updateActiveTrip, comfortSignal);
   capture.start();
-  wakeLock = createBrowserWakeLockController(globalThis, { onChange: render });
-  wakeLock.bindVisibilityRecovery();
-  await wakeLock.request();
+  await acquireWakeLock();
   shell.goToScreen("recording");
 }
 
@@ -132,8 +130,7 @@ async function finishTrip() {
   capture?.stop();
   capture = null;
   stopComfortSignalDecay();
-  await wakeLock?.release();
-  wakeLock = null;
+  await releaseWakeLock();
 
   if (recorder) {
     activeTrip = await recorder.finishTrip();
@@ -143,6 +140,19 @@ async function finishTrip() {
   comfortSignal = null;
   tripRecovery = await recoverInterruptedTrip({ store: tripStore });
   shell.goToScreen("comfort-report");
+}
+
+async function acquireWakeLock() {
+  await releaseWakeLock();
+  wakeLock = createBrowserWakeLockController(globalThis, { onChange: render });
+  wakeLock.bindVisibilityRecovery();
+  await wakeLock.request();
+}
+
+async function releaseWakeLock() {
+  const released = wakeLock;
+  wakeLock = null;
+  await released?.release();
 }
 
 async function applyTripRecovery(action) {
@@ -157,9 +167,7 @@ async function applyTripRecovery(action) {
     startComfortSignalDecay();
     capture = createBrowserTripCapture(globalThis, recorder, updateActiveTrip, comfortSignal);
     capture.start();
-    wakeLock = createBrowserWakeLockController(globalThis, { onChange: render });
-    wakeLock.bindVisibilityRecovery();
-    await wakeLock.request();
+    await acquireWakeLock();
     shell.goToScreen("recording");
     return;
   }
@@ -168,6 +176,7 @@ async function applyTripRecovery(action) {
     activeTrip = await tripRecovery.finishTrip();
     comfortSignal = null;
     stopComfortSignalDecay();
+    await releaseWakeLock();
     tripRecovery = await recoverInterruptedTrip({ store: tripStore });
     shell.goToScreen("comfort-report");
     return;
@@ -179,7 +188,7 @@ async function applyTripRecovery(action) {
     recorder = null;
     comfortSignal = null;
     stopComfortSignalDecay();
-    wakeLock = null;
+    await releaseWakeLock();
     tripRecovery = await recoverInterruptedTrip({ store: tripStore });
   }
 }
