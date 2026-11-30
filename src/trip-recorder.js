@@ -49,6 +49,19 @@ export function createTripRecorder({
       await flushBatchIfReady();
       return clone(sample);
     },
+    async recordConfidenceMarker(marker) {
+      ensureRecording(activeTrip);
+      activeTrip.confidenceMarkers ??= [];
+
+      if (activeTrip.confidenceMarkers.some((existing) => existing.type === marker.type)) {
+        return null;
+      }
+
+      activeTrip.confidenceMarkers.push(clone(marker));
+      await persistActiveTrip(store, activeTrip);
+      pendingSamples = 0;
+      return clone(marker);
+    },
     async flush() {
       ensureRecording(activeTrip);
       await persistActiveTrip(store, activeTrip);

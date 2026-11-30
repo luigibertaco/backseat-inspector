@@ -2,7 +2,8 @@ import { createAppShell, renderAppShell } from "./app-shell.js";
 import { createComfortReport } from "./comfort-report.js";
 import { createComfortSignal } from "./comfort-signal.js";
 import { createBrowserPermissionFlow } from "./permissions.js";
-import { createEpochClock, normalizeGpsPosition, normalizeMotionEvent } from "./sensor-normalization.js";
+import { createEpochClock } from "./sensor-normalization.js";
+import { createBrowserTripCapture } from "./trip-capture.js";
 import { createTripDatasetExportJson } from "./trip-export.js";
 import {
   createLocalStorageTripStore,
@@ -120,7 +121,13 @@ async function startTrip() {
   comfortSignal = createComfortSignal();
   startComfortSignalDecay();
   tripRecovery = await recoverInterruptedTrip({ store: tripStore });
-  capture = createBrowserTripCapture(globalThis, recorder, updateActiveTrip, comfortSignal);
+  capture = createBrowserTripCapture({
+    browser: globalThis,
+    recorder,
+    clock: epochClock,
+    onSample: updateActiveTrip,
+    signal: comfortSignal,
+  });
   capture.start();
   await acquireWakeLock();
   shell.goToScreen("recording");
@@ -165,7 +172,13 @@ async function applyTripRecovery(action) {
     activeTrip = recorder.snapshot();
     comfortSignal = createComfortSignal();
     startComfortSignalDecay();
-    capture = createBrowserTripCapture(globalThis, recorder, updateActiveTrip, comfortSignal);
+    capture = createBrowserTripCapture({
+      browser: globalThis,
+      recorder,
+      clock: epochClock,
+      onSample: updateActiveTrip,
+      signal: comfortSignal,
+    });
     capture.start();
     await acquireWakeLock();
     shell.goToScreen("recording");
@@ -240,34 +253,6 @@ async function submitTripReview(form) {
 function updateActiveTrip() {
   activeTrip = recorder?.snapshot() ?? activeTrip;
   render();
-}
-
-function createBrowserTripCapture(browser, tripRecorder, onSample, signal = null) {
-  let gpsWatchId = null;
-  const motionHandler = (event) => {
-    const sample = normalizeMotionEvent(event, epochClock);
-    signal?.observeMotionSample(sample);
-    void tripRecorder.recordMotionSample(sample).then(onSample);
-  };
-
-  return {
-    start() {
-      browser.addEventListener?.("devicemotion", motionHandler);
-
-      if (browser.navigator?.geolocation?.watchPosition) {
-        gpsWatchId = browser.navigator.geolocation.watchPosition((position) => {
-          void tripRecorder.recordGpsSample(normalizeGpsPosition(position)).then(onSample);
-        });
-      }
-    },
-    stop() {
-      browser.removeEventListener?.("devicemotion", motionHandler);
-
-      if (gpsWatchId !== null && browser.navigator?.geolocation?.clearWatch) {
-        browser.navigator.geolocation.clearWatch(gpsWatchId);
-      }
-    },
-  };
 }
 
 function startComfortSignalDecay() {

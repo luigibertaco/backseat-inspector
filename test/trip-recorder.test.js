@@ -245,3 +245,23 @@ function sequenceClock(...timestamps) {
 
   return () => timestamps[Math.min(index++, timestamps.length - 1)];
 }
+
+test("Trip recorder persists one Confidence Marker per type on the recording Trip", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-1", deviceId: "device-1" });
+  const marker = {
+    type: "gps-unavailable",
+    severity: "medium",
+    reason: "Location was unavailable during this Trip.",
+    startedAtMs: 1_700_000_000_000,
+  };
+
+  await assert.rejects(recorder.recordConfidenceMarker(marker), /Start a Trip/);
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  assert.deepEqual(await recorder.recordConfidenceMarker(marker), marker);
+  assert.equal(await recorder.recordConfidenceMarker({ ...marker, startedAtMs: 2 }), null);
+
+  assert.deepEqual((await store.loadActiveTrip()).confidenceMarkers, [marker]);
+  assert.deepEqual((await recorder.finishTrip()).confidenceMarkers, [marker]);
+});
