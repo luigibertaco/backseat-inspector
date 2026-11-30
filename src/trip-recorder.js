@@ -1,3 +1,9 @@
+import {
+  countEventMotionDetailSamples,
+  createComfortEventDetector,
+  enrichComfortEventSpeedContext,
+  findNearestSpeedMetersPerSecond,
+} from "./comfort-events.js";
 import { createMotionSummary, observeMotionSample } from "./motion-summary.js";
 
 // Schema "2" is the compact Trip contract from ADR 0004: full GPS samples,
@@ -25,6 +31,9 @@ export function createTripRecorder({
 } = {}) {
   let activeTrip = initialTrip ? normalizeCompactTrip(clone(initialTrip)) : null;
   let pendingSamples = 0;
+  // Detector state is not persisted: after recovery it starts fresh and only
+  // finalized Comfort Events (and the next event sequence) carry over.
+  let detector = createDetector();
 
   return {
     async startTrip({ mountingMode } = {}) {
@@ -43,24 +52,45 @@ export function createTripRecorder({
         },
         motionSummary: createMotionSummary(),
         comfortEvents: [],
+        nextComfortEventSequence: 1,
         confidenceMarkers: [],
       };
       pendingSamples = 0;
+      detector = createDetector();
       await persistActiveTrip(store, activeTrip);
       return clone(activeTrip);
     },
-    // Motion readings are summarized, not stored. Streaming Comfort Event
-    // detection (and its bounded Event Motion Detail) plugs in here.
+    // Motion readings are summarized and fed to streaming Comfort Event
+    // detection, then dropped. Only Event Motion Detail on finalized Comfort
+    // Events is stored, and a finalized event is persisted right away.
     async recordMotionSample(sample) {
       ensureRecording(activeTrip);
       observeMotionSample(activeTrip.motionSummary, sample);
-      pendingSamples += 1;
-      await flushBatchIfReady();
+      const finalized = detector.push(sample);
+
+      if (finalized.length > 0) {
+        storeFinalizedComfortEvents(activeTrip, finalized);
+        await persistActiveTrip(store, activeTrip);
+        pendingSamples = 0;
+      } else {
+        pendingSamples += 1;
+        await flushBatchIfReady();
+      }
+
       return clone(activeTrip.motionSummary);
     },
     async recordGpsSample(sample) {
       ensureRecording(activeTrip);
       activeTrip.streams.gps.push(clone(sample));
+
+      // GPS context enrichment happens only while recording; finished Trips
+      // are never enriched.
+      if (Number.isFinite(sample?.speedMetersPerSecond)) {
+        for (const event of activeTrip.comfortEvents) {
+          enrichComfortEventSpeedContext(event, findTripSpeed);
+        }
+      }
+
       pendingSamples += 1;
       await flushBatchIfReady();
       return clone(sample);
@@ -86,6 +116,9 @@ export function createTripRecorder({
     },
     async finishTrip() {
       ensureRecording(activeTrip);
+      // Force-finalize open and pending Comfort Events so recent events are
+      // kept; their Event Motion Detail notes an incomplete post window.
+      storeFinalizedComfortEvents(activeTrip, detector.finish());
       const finishedTrip = await finishStoredTrip({
         store,
         trip: activeTrip,
@@ -105,6 +138,14 @@ export function createTripRecorder({
       return activeTrip ? clone(activeTrip) : null;
     },
   };
+
+  function createDetector() {
+    return createComfortEventDetector({ findSpeedMetersPerSecond: findTripSpeed });
+  }
+
+  function findTripSpeed(timestamp) {
+    return findNearestSpeedMetersPerSecond(activeTrip?.streams?.gps ?? [], timestamp);
+  }
 
   async function flushBatchIfReady() {
     if (pendingSamples >= batchSize) {
@@ -451,9 +492,44 @@ function parseJsonOrNull(value) {
 function normalizeCompactTrip(trip) {
   trip.streams = { gps: Array.isArray(trip.streams?.gps) ? trip.streams.gps : [] };
   trip.motionSummary ??= createMotionSummary();
-  trip.comfortEvents ??= [];
+  trip.comfortEvents = Array.isArray(trip.comfortEvents) ? trip.comfortEvents : [];
+  trip.nextComfortEventSequence = resolveNextComfortEventSequence(trip);
   trip.confidenceMarkers ??= [];
   return trip;
+}
+
+/**
+ * Comfort Event IDs are `${tripId}-ce-${sequence}`, assigned when an event
+ * finalizes. The sequence is monotonic within a Trip and stored on the Trip as
+ * `nextComfortEventSequence`.
+ */
+export function createComfortEventId(tripId, sequence) {
+  return `${tripId}-ce-${sequence}`;
+}
+
+const COMFORT_EVENT_SEQUENCE_PATTERN = /-ce-(\d+)$/;
+
+// The stored sequence is trusted only if it is ahead of every stored event,
+// so a stale or missing value can never reissue an existing event ID.
+export function resolveNextComfortEventSequence(trip) {
+  const events = Array.isArray(trip?.comfortEvents) ? trip.comfortEvents : [];
+  const stored = Number.isInteger(trip?.nextComfortEventSequence) ? trip.nextComfortEventSequence : 1;
+  const highestStoredSequence = events.reduce((highest, event) => {
+    const match = COMFORT_EVENT_SEQUENCE_PATTERN.exec(event?.eventId ?? "");
+    return match ? Math.max(highest, Number(match[1])) : highest;
+  }, 0);
+
+  return Math.max(1, stored, highestStoredSequence + 1, events.length + 1);
+}
+
+function storeFinalizedComfortEvents(trip, events) {
+  for (const event of events) {
+    const sequence = resolveNextComfortEventSequence(trip);
+
+    trip.comfortEvents.push({ eventId: createComfortEventId(trip.tripId, sequence), ...event });
+    trip.nextComfortEventSequence = sequence + 1;
+    trip.motionSummary.retainedEventSampleCount += countEventMotionDetailSamples(event);
+  }
 }
 
 function readJson(storage, key, notices) {

@@ -253,13 +253,17 @@ function cloneArray(values) {
 
 // Stored Comfort Events keep their own eventId. The fallback only covers
 // events stored without one, so Trip Review controls always have a key.
+// Event Motion Detail is evidence for tuning and export, not report content,
+// so report copies of Comfort Events leave it out.
 function withComfortEventId(event, index) {
-  if (event?.eventId) {
-    return structuredClone(event);
+  const { motionDetail: _motionDetail, ...summary } = structuredClone(event ?? {});
+
+  if (summary.eventId) {
+    return summary;
   }
 
   return {
-    ...structuredClone(event),
+    ...summary,
     eventId: `${event?.type}-${event?.startedAtMs}-${event?.endedAtMs}-${index}`,
   };
 }

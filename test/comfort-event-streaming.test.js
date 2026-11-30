@@ -1,0 +1,579 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  EVENT_MOTION_DETAIL_LIMITS,
+  POST_WINDOW_INCOMPLETE_NOTE,
+  SAMPLE_CAP_REDUCTION,
+  createComfortEventDetector,
+  detectComfortEvents,
+} from "../src/comfort-events.js";
+import { createComfortReport } from "../src/comfort-report.js";
+import { createTripDatasetExport } from "../src/trip-export.js";
+import {
+  createMemoryTripStore,
+  createTripRecorder,
+  recoverInterruptedTrip,
+} from "../src/trip-recorder.js";
+import { createTripReview } from "../src/trip-review.js";
+import { createMotionSummary } from "../src/motion-summary.js";
+import { createAppShell, renderAppShell } from "../src/app-shell.js";
+
+const T0 = 1_700_000_000_000;
+const STEP_MS = 50;
+const MAX_RETAINED_PER_EVENT =
+  EVENT_MOTION_DETAIL_LIMITS.preSampleCap +
+  EVENT_MOTION_DETAIL_LIMITS.duringSampleCap +
+  EVENT_MOTION_DETAIL_LIMITS.postSampleCap;
+
+test("streaming detection and the batch API produce the same Comfort Events from one core", () => {
+  const motion = mixedEventMotion();
+  const gps = [gpsSample(T0, 12), gpsSample(T0 + 20_000, 9)];
+  const detector = createComfortEventDetector({
+    findSpeedMetersPerSecond: (timestamp) => nearestSpeed(gps, timestamp),
+  });
+  const streamed = [];
+
+  for (const sample of motion) {
+    streamed.push(...detector.push(sample));
+  }
+
+  streamed.push(...detector.finish());
+
+  const batch = detectComfortEvents({ streams: { motion, gps } });
+
+  assert.deepEqual(
+    batch.map((event) => event.type),
+    [
+      "hard-braking",
+      "strong-acceleration",
+      "uncomfortable-turn",
+      "abrupt-lateral-variation",
+      "vertical-impact",
+      "rough-road-segment",
+    ],
+  );
+  assert.deepEqual(streamed, batch);
+  assert.deepEqual(detectComfortEvents(motion).map((event) => event.type), batch.map((event) => event.type));
+});
+
+test("live motion readings become stored Comfort Events with monotonic IDs, persisted when they finalize", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-live", deviceId: "d", batchSize: 1_000 });
+  const motion = mixedEventMotion();
+  const gps = [gpsSample(T0, 12), gpsSample(T0 + 20_000, 9)];
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+
+  for (const sample of gps) {
+    await recorder.recordGpsSample(sample);
+  }
+
+  const writeCounts = [];
+
+  for (const sample of motion) {
+    const before = recorder.snapshot().comfortEvents.length;
+    const writesBefore = store.writes.length;
+    await recorder.recordMotionSample(sample);
+
+    if (recorder.snapshot().comfortEvents.length > before) {
+      writeCounts.push(store.writes.length - writesBefore);
+    }
+  }
+
+  const persisted = await store.loadActiveTrip();
+  const expected = detectComfortEvents({ streams: { motion, gps } });
+
+  // Every finalized event caused an immediate write, with batching far away.
+  assert.ok(writeCounts.length >= 5);
+  assert.ok(writeCounts.every((count) => count === 1));
+  assert.equal(persisted.streams.motion, undefined);
+  assert.deepEqual(
+    persisted.comfortEvents.map((event) => event.eventId),
+    persisted.comfortEvents.map((_, index) => `trip-live-ce-${index + 1}`),
+  );
+  assert.equal(persisted.nextComfortEventSequence, persisted.comfortEvents.length + 1);
+
+  const finished = await recorder.finishTrip();
+
+  assert.deepEqual(
+    finished.comfortEvents.map(({ eventId, ...event }) => event),
+    expected,
+  );
+  assert.equal(
+    finished.motionSummary.retainedEventSampleCount,
+    finished.comfortEvents.reduce(
+      (total, event) =>
+        total + event.motionDetail.counts.pre + event.motionDetail.counts.during + event.motionDetail.counts.post,
+      0,
+    ),
+  );
+  assert.ok(finished.motionSummary.retainedEventSampleCount < finished.motionSummary.observedCount);
+});
+
+test("the next Comfort Event sequence survives interrupted Trip recovery", async () => {
+  const store = createMemoryTripStore(
+    interruptedTripWith({
+      comfortEvents: [storedEvent("trip-recovered-ce-1"), storedEvent("trip-recovered-ce-2")],
+      nextComfortEventSequence: 4,
+    }),
+  );
+  const recovery = await recoverInterruptedTrip({ store });
+  const recorder = await recovery.continueTrip();
+
+  await recordAll(recorder, brakingMotion(T0 + 60_000));
+  const finished = await recorder.finishTrip();
+
+  assert.deepEqual(
+    finished.comfortEvents.map((event) => event.eventId),
+    ["trip-recovered-ce-1", "trip-recovered-ce-2", "trip-recovered-ce-4"],
+  );
+  assert.equal(finished.nextComfortEventSequence, 5);
+});
+
+test("the next Comfort Event sequence is derived from stored events when missing or stale", async () => {
+  for (const nextComfortEventSequence of [undefined, 2]) {
+    const store = createMemoryTripStore(
+      interruptedTripWith({
+        comfortEvents: [storedEvent("trip-recovered-ce-1"), storedEvent("trip-recovered-ce-5")],
+        nextComfortEventSequence,
+      }),
+    );
+    const recorder = await (await recoverInterruptedTrip({ store })).continueTrip();
+
+    await recordAll(recorder, brakingMotion(T0 + 60_000));
+    const ids = (await recorder.finishTrip()).comfortEvents.map((event) => event.eventId);
+
+    assert.deepEqual(ids, ["trip-recovered-ce-1", "trip-recovered-ce-5", "trip-recovered-ce-6"]);
+  }
+});
+
+test("Trip Review Event Labels bind to stored Comfort Event IDs with display context", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-reviewed", deviceId: "d" });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recordAll(recorder, mixedEventMotion());
+  const finished = await recorder.finishTrip();
+  const report = createComfortReport(finished);
+  const firstId = finished.comfortEvents[0].eventId;
+  const review = createTripReview({
+    tripId: finished.tripId,
+    comfortEvents: report.comfortEvents,
+    eventLabels: { [firstId]: { label: "correct" } },
+    now: () => "2026-05-19T10:20:00.000Z",
+  });
+
+  assert.deepEqual(
+    review.eventLabels.map((label) => label.eventId),
+    finished.comfortEvents.map((event) => event.eventId),
+  );
+  assert.deepEqual(review.eventLabels[0], {
+    eventId: "trip-reviewed-ce-1",
+    eventType: finished.comfortEvents[0].type,
+    eventStartedAtMs: finished.comfortEvents[0].startedAtMs,
+    eventEndedAtMs: finished.comfortEvents[0].endedAtMs,
+    label: "correct",
+    note: "",
+  });
+});
+
+test("GPS enriches finalized Comfort Events during recording without changing identity or core metrics", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-gps", deviceId: "d" });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recordAll(recorder, [
+    ...verticalImpactMotion(T0),
+    ...roughRoadMotion(T0 + 5_000, 20),
+    ...quietMotion(T0 + 7_000, 20),
+  ]);
+
+  const [impactBefore, roughBefore] = recorder.snapshot().comfortEvents;
+
+  assert.equal(impactBefore.metrics.speedAtPeakMetersPerSecond, null);
+  assert.match(impactBefore.driverControl.interpretation, /without GPS speed context/);
+  assert.equal(roughBefore.metrics.speedResponse, "unknown");
+
+  // A GPS sample without speed enriches nothing.
+  await recorder.recordGpsSample({ ...gpsSample(T0 + 5_000, null) });
+  assert.equal(recorder.snapshot().comfortEvents[0].metrics.speedAtPeakMetersPerSecond, null);
+
+  await recorder.recordGpsSample(gpsSample(T0 + 5_000, 13.9));
+
+  const [impactAfter, roughAfter] = recorder.snapshot().comfortEvents;
+
+  assert.equal(impactAfter.metrics.speedAtPeakMetersPerSecond, 13.9);
+  assert.match(impactAfter.driverControl.interpretation, /about 50 km\/h/);
+  assert.equal(roughAfter.metrics.speedAtStartMetersPerSecond, 13.9);
+  assert.equal(roughAfter.metrics.speedAtEndMetersPerSecond, 13.9);
+  assert.equal(roughAfter.metrics.speedResponse, "maintained");
+  assert.equal(roughAfter.driverControl.speedResponse, "maintained");
+  assert.match(roughAfter.driverControl.interpretation, /speed was maintained/);
+
+  for (const [before, after] of [[impactBefore, impactAfter], [roughBefore, roughAfter]]) {
+    assert.equal(after.eventId, before.eventId);
+    assert.equal(after.type, before.type);
+    assert.equal(after.startedAtMs, before.startedAtMs);
+    assert.equal(after.endedAtMs, before.endedAtMs);
+    assert.deepEqual(after.motionDetail, before.motionDetail);
+
+    for (const key of [
+      "axis",
+      "peakMetersPerSecondSquared",
+      "peakAbsMetersPerSecondSquared",
+      "peakJerkMetersPerSecondCubed",
+      "peakAbsJerkMetersPerSecondCubed",
+      "sampleCount",
+    ]) {
+      assert.equal(after.metrics[key], before.metrics[key], key);
+    }
+  }
+
+  // Existing speed context is never overwritten by later GPS.
+  await recorder.recordGpsSample(gpsSample(T0 + 50, 2));
+  assert.equal(recorder.snapshot().comfortEvents[0].metrics.speedAtPeakMetersPerSecond, 13.9);
+});
+
+test("no GPS enrichment happens after a Trip is finished", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-final", deviceId: "d" });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recordAll(recorder, [...verticalImpactMotion(T0), ...quietMotion(T0 + 1_000, 20)]);
+  const finished = await recorder.finishTrip();
+
+  assert.equal(finished.comfortEvents[0].metrics.speedAtPeakMetersPerSecond, null);
+  await assert.rejects(recorder.recordGpsSample(gpsSample(T0 + 100, 12)), /Start a Trip/);
+  assert.deepEqual(await store.loadTrip("trip-final"), finished);
+  assert.deepEqual(createComfortReport(await store.loadTrip("trip-final")), createComfortReport(finished));
+});
+
+test("Event Motion Detail keeps full normalized pre, during, and post readings", () => {
+  const motion = brakingMotion(T0);
+  const [event] = detectComfortEvents(motion);
+  const detail = event.motionDetail;
+  const contributing = motion.filter((sample) => sample.acceleration.y <= -2.7);
+  const firstTs = contributing[0].timestamp;
+  const lastTs = contributing.at(-1).timestamp;
+
+  assert.equal(event.type, "hard-braking");
+  assert.equal(event.metrics.sampleCount, contributing.length);
+  assert.equal(detail.sampleCount, contributing.length);
+  assert.deepEqual(detail.windowMs, { pre: 500, post: 500 });
+  assert.deepEqual(detail.during, contributing);
+  assert.deepEqual(
+    detail.pre,
+    motion.filter((sample) => sample.timestamp < firstTs && sample.timestamp >= firstTs - 500),
+  );
+  assert.deepEqual(
+    detail.post,
+    motion.filter((sample) => sample.timestamp > lastTs && sample.timestamp <= lastTs + 500),
+  );
+  assert.deepEqual(detail.counts, {
+    pre: detail.pre.length,
+    during: detail.during.length,
+    post: detail.post.length,
+  });
+  assert.equal(detail.counts.pre, 10);
+  assert.equal(detail.counts.post, 10);
+  assert.deepEqual(detail.reductionReasons, []);
+  assert.deepEqual(detail.notes, []);
+  // Full normalized readings, not just the detection axis.
+  assert.deepEqual(Object.keys(detail.during[0]).sort(), [
+    "acceleration",
+    "accelerationIncludingGravity",
+    "intervalMs",
+    "rotationRate",
+    "timestamp",
+  ]);
+  assert.notEqual(detail.during[0], contributing[0], "retained readings are copies");
+});
+
+test("long events keep representative bounded detail: start, end, peak acceleration, peak jerk, evenly spaced", () => {
+  const count = 400;
+  const peakIndex = 137;
+  const jerkIndex = 290;
+  const turn = Array.from({ length: count }, (_, index) => {
+    let x = 2.5 + (index % 7) * 0.01;
+
+    if (index === 0) {
+      x = 2.3; // gentle entry so no abrupt lateral variation is detected
+    } else if (index === peakIndex) {
+      x = 4.0;
+    } else if (index === jerkIndex) {
+      x = 2.25;
+    } else if (index === jerkIndex + 1) {
+      x = 3.95; // largest step between consecutive readings
+    } else if (index === count - 1) {
+      x = 2.3;
+    }
+
+    return motionSample(T0 + 1_000 + index * 10, { x });
+  });
+  const motion = [
+    ...quietMotion(T0, 20),
+    motionSample(T0 + 990, { x: 1.2 }),
+    ...turn,
+    motionSample(T0 + 1_000 + count * 10, { x: 1.2 }),
+    ...quietMotion(T0 + 1_010 + count * 10, 20),
+  ];
+  const [event] = detectComfortEvents(motion);
+  const during = event.motionDetail.during;
+  const timestamps = during.map((sample) => sample.timestamp);
+
+  assert.equal(event.type, "uncomfortable-turn");
+  assert.equal(event.metrics.sampleCount, count);
+  assert.equal(event.metrics.peakMetersPerSecondSquared, 4);
+  assert.equal(event.metrics.peakJerkMetersPerSecondCubed, 170);
+  assert.equal(event.motionDetail.sampleCount, count);
+  assert.equal(during.length, EVENT_MOTION_DETAIL_LIMITS.duringSampleCap);
+  assert.equal(event.motionDetail.counts.during, during.length);
+  assert.deepEqual(event.motionDetail.reductionReasons, [SAMPLE_CAP_REDUCTION]);
+  assert.ok(timestamps.includes(turn[0].timestamp), "start");
+  assert.ok(timestamps.includes(turn.at(-1).timestamp), "end");
+  assert.ok(timestamps.includes(turn[peakIndex].timestamp), "peak acceleration");
+  assert.ok(timestamps.includes(turn[jerkIndex + 1].timestamp), "peak jerk");
+  assert.deepEqual(timestamps, [...timestamps].sort((a, b) => a - b));
+
+  // Evenly spaced: no gap between retained readings is wildly larger than average.
+  const gaps = timestamps.slice(1).map((value, index) => value - timestamps[index]);
+  const averageGap = (turn.at(-1).timestamp - turn[0].timestamp) / (during.length - 1);
+  assert.ok(Math.max(...gaps) <= averageGap * 2.5, `max gap ${Math.max(...gaps)}`);
+});
+
+test("long rough-road segments keep complete metrics while retained detail stays capped", () => {
+  const rough = roughRoadMotion(T0 + 1_000, 60 * 10, 1000 / 60); // 10 s at 60 Hz
+  const motion = [...quietMotion(T0, 20), ...rough, ...quietMotion(T0 + 12_000, 20)];
+  const detector = createComfortEventDetector();
+  let maxBuffered = 0;
+  const events = [];
+
+  for (const sample of motion) {
+    events.push(...detector.push(sample));
+    maxBuffered = Math.max(maxBuffered, detector.bufferedSampleCount);
+  }
+
+  events.push(...detector.finish());
+  const [event] = events;
+
+  assert.equal(events.length, 1);
+  assert.equal(event.type, "rough-road-segment");
+  assert.equal(event.metrics.sampleCount, rough.length);
+  assert.equal(event.startedAtMs, rough[0].timestamp);
+  assert.equal(event.endedAtMs, rough.at(-1).timestamp);
+  assert.equal(event.metrics.peakAbsMetersPerSecondSquared, 2.4);
+  assert.equal(event.motionDetail.sampleCount, rough.length);
+  assert.ok(event.motionDetail.counts.during <= EVENT_MOTION_DETAIL_LIMITS.duringSampleCap);
+  assert.ok(
+    event.motionDetail.counts.pre + event.motionDetail.counts.during + event.motionDetail.counts.post <=
+      MAX_RETAINED_PER_EVENT,
+  );
+  assert.ok(event.motionDetail.reductionReasons.includes(SAMPLE_CAP_REDUCTION));
+  // Memory while the segment is open is bounded too, not proportional to its length.
+  const bufferBound =
+    EVENT_MOTION_DETAIL_LIMITS.preSampleCap * 2 + 1 + EVENT_MOTION_DETAIL_LIMITS.duringSampleCap * 2 + 5;
+  assert.ok(maxBuffered <= bufferBound, `buffered ${maxBuffered}`);
+  assert.ok(maxBuffered < rough.length / 2);
+});
+
+test("finishing force-finalizes pending events and notes post-window-incomplete on the event only", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-cut", deviceId: "d" });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  // A braking event that has ended but whose post window has not elapsed, and
+  // a turn that is still open when the Trip finishes.
+  await recordAll(recorder, [
+    ...quietMotion(T0, 10),
+    motionSample(T0 + 500, { y: -3.1 }),
+    motionSample(T0 + 550, { y: -3.3 }),
+    motionSample(T0 + 600, { y: -0.1 }),
+    motionSample(T0 + 650, { x: 2.3 }),
+    motionSample(T0 + 700, { x: 2.8 }),
+  ]);
+
+  assert.deepEqual(recorder.snapshot().comfortEvents, []);
+
+  const finished = await recorder.finishTrip();
+  const [braking, turn] = finished.comfortEvents;
+
+  assert.deepEqual(finished.comfortEvents.map((event) => event.type), ["hard-braking", "uncomfortable-turn"]);
+  assert.deepEqual(finished.comfortEvents.map((event) => event.eventId), ["trip-cut-ce-1", "trip-cut-ce-2"]);
+  assert.deepEqual(braking.motionDetail.notes, [POST_WINDOW_INCOMPLETE_NOTE]);
+  assert.equal(braking.motionDetail.counts.post, 3);
+  assert.deepEqual(turn.motionDetail.notes, [POST_WINDOW_INCOMPLETE_NOTE]);
+  assert.equal(turn.motionDetail.counts.post, 0);
+  assert.equal(turn.metrics.sampleCount, 2);
+  assert.deepEqual(finished.confidenceMarkers, []);
+  assert.deepEqual((await store.loadTrip("trip-cut")).comfortEvents, finished.comfortEvents);
+});
+
+test("a long no-event Trip holds only the pre-event ring buffer and retains nothing", async () => {
+  const detector = createComfortEventDetector();
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-quiet", deviceId: "d" });
+  let maxBuffered = 0;
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+
+  // One event early on, then a long quiet stretch.
+  const motion = [...brakingMotion(T0), ...quietMotion(T0 + 5_000, 20_000, 16)];
+
+  for (const sample of motion) {
+    detector.push(sample);
+    await recorder.recordMotionSample(sample);
+    maxBuffered = Math.max(maxBuffered, detector.bufferedSampleCount);
+  }
+
+  assert.ok(maxBuffered <= MAX_RETAINED_PER_EVENT + EVENT_MOTION_DETAIL_LIMITS.preSampleCap + 1);
+  assert.equal(detector.bufferedSampleCount, EVENT_MOTION_DETAIL_LIMITS.preSampleCap + 1);
+  assert.equal(detector.pendingEventCount, 0);
+
+  const trip = await recorder.finishTrip();
+
+  assert.equal(trip.comfortEvents.length, 1);
+  assert.equal(trip.motionSummary.observedCount, motion.length);
+  assert.equal(trip.motionSummary.retainedEventSampleCount, 10 + 6 + 10);
+});
+
+test("Event Motion Detail stays out of the Comfort Report UI but is included in the export", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-export",
+    deviceId: "d",
+    now: (() => {
+      const times = ["2026-05-19T10:00:00.000Z", "2026-05-19T10:05:00.000Z"];
+      let index = 0;
+      return () => times[Math.min(index++, times.length - 1)];
+    })(),
+  });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recordAll(recorder, brakingMotion(T0));
+  const trip = await recorder.finishTrip();
+  const report = createComfortReport(trip);
+  const exported = createTripDatasetExport(trip);
+
+  assert.ok(trip.comfortEvents[0].motionDetail);
+  assert.equal(report.comfortEvents[0].motionDetail, undefined);
+  assert.equal(report.rawView.comfortEvents[0].motionDetail, undefined);
+  assert.equal(report.trustedView.comfortEvents[0].motionDetail, undefined);
+  assert.equal(report.comfortEvents[0].eventId, "trip-export-ce-1");
+  assert.deepEqual(exported.comfortEvents, trip.comfortEvents);
+  assert.equal(exported.comfortReport.comfortEvents[0].motionDetail, undefined);
+
+  const html = renderAppShell(createAppShell("comfort-report"), null, { activeTrip: trip });
+  assert.match(html, /Hard braking/i);
+  assert.doesNotMatch(html, /motionDetail|accelerationIncludingGravity|Event Motion Detail/);
+});
+
+async function recordAll(recorder, samples) {
+  for (const sample of samples) {
+    await recorder.recordMotionSample(sample);
+  }
+}
+
+function motionSample(timestamp, acceleration, intervalMs = STEP_MS) {
+  const x = acceleration.x ?? 0.05;
+  const y = acceleration.y ?? -0.05;
+  const z = acceleration.z ?? 0.05;
+
+  return {
+    timestamp,
+    acceleration: { x, y, z },
+    accelerationIncludingGravity: { x, y, z: z + 9.81 },
+    rotationRate: { alpha: 0.1, beta: 0.2, gamma: 0.3 },
+    intervalMs,
+  };
+}
+
+function quietMotion(start, count, step = STEP_MS) {
+  return Array.from({ length: count }, (_, index) => motionSample(start + index * step, {}, step));
+}
+
+function brakingMotion(start) {
+  const values = [-2.9, -3.2, -3.6, -3.4, -3.0, -2.8];
+
+  return [
+    ...quietMotion(start, 20),
+    ...values.map((y, index) => motionSample(start + 1_000 + index * STEP_MS, { y })),
+    ...quietMotion(start + 1_000 + values.length * STEP_MS, 20),
+  ];
+}
+
+function verticalImpactMotion(start) {
+  return [...quietMotion(start - 1_000, 20), motionSample(start, { z: 3.9 }), ...quietMotion(start + STEP_MS, 20)];
+}
+
+function roughRoadMotion(start, count, step = STEP_MS) {
+  return Array.from({ length: count }, (_, index) =>
+    motionSample(start + index * step, { z: index % 2 === 0 ? 1.8 + (index === 4 ? 0.6 : 0) : -1.9 }, step),
+  );
+}
+
+function mixedEventMotion() {
+  return [
+    ...brakingMotion(T0),
+    ...[2.9, 3.3, 3.0].map((y, index) => motionSample(T0 + 4_000 + index * STEP_MS, { y })),
+    ...quietMotion(T0 + 4_150, 20),
+    ...[2.4, 2.9, 2.6].map((x, index) => motionSample(T0 + 6_000 + index * STEP_MS, { x })),
+    motionSample(T0 + 6_150, { x: 1.3 }),
+    ...quietMotion(T0 + 6_200, 20),
+    motionSample(T0 + 8_000, { x: 1.4 }),
+    motionSample(T0 + 8_250, { x: -1.5 }),
+    ...quietMotion(T0 + 8_500, 20),
+    ...verticalImpactMotion(T0 + 11_000),
+    ...roughRoadMotion(T0 + 14_000, 30),
+    ...quietMotion(T0 + 15_500, 20),
+  ];
+}
+
+function gpsSample(timestamp, speedMetersPerSecond) {
+  return { timestamp, latitude: 0, longitude: 0, speedMetersPerSecond, accuracyMeters: 8 };
+}
+
+function nearestSpeed(samples, timestamp) {
+  let best = null;
+
+  for (const sample of samples) {
+    if (!best || Math.abs(sample.timestamp - timestamp) < Math.abs(best.timestamp - timestamp)) {
+      best = sample;
+    }
+  }
+
+  return best?.speedMetersPerSecond ?? null;
+}
+
+function storedEvent(eventId) {
+  return {
+    eventId,
+    type: "hard-braking",
+    startedAtMs: T0,
+    endedAtMs: T0 + 100,
+    explanation: "Hard braking was detected from sustained longitudinal deceleration.",
+    metrics: { axis: "longitudinal", sampleCount: 2 },
+  };
+}
+
+function interruptedTripWith({ comfortEvents, nextComfortEventSequence }) {
+  const trip = {
+    schemaVersion: "2",
+    tripId: "trip-recovered",
+    deviceId: "d",
+    mountingMode: "fixed-mount",
+    status: "recording",
+    timestamps: { startedAt: "2026-05-19T10:00:00.000Z", finishedAt: null },
+    streams: { gps: [] },
+    motionSummary: createMotionSummary(),
+    comfortEvents,
+    confidenceMarkers: [],
+  };
+
+  if (nextComfortEventSequence !== undefined) {
+    trip.nextComfortEventSequence = nextComfortEventSequence;
+  }
+
+  return trip;
+}

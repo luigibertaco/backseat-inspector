@@ -24,7 +24,11 @@ export function createTripDatasetExport(trip, { algorithmVersion = DEFAULT_ALGOR
       gps: cloneArray(trip.streams?.gps),
     },
     motionSummary: clone(trip.motionSummary ?? createMotionSummary()),
-    comfortEvents: cloneArray(comfortReport.comfortEvents),
+    // Stored Comfort Events, including their Event Motion Detail.
+    comfortEvents: cloneArray(trip.comfortEvents).map((event, index) => ({
+      ...event,
+      eventId: comfortReport.comfortEvents[index]?.eventId ?? event.eventId,
+    })),
     confidenceMarkers: cloneArray(trip.confidenceMarkers),
     comfortReport: clone(comfortReport),
     tripReview: trip.tripReview ? clone(trip.tripReview) : null,
