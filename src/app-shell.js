@@ -1,4 +1,5 @@
 import { createComfortReport } from "./comfort-report.js";
+import { escapeHtml } from "./html.js";
 import {
   EVENT_LABELS,
   PERCEIVED_ACCURACY_OPTIONS,
@@ -46,6 +47,9 @@ export function createAppShell(initialScreenId = "start") {
   let currentScreen =
     findScreen(initialScreenId) ?? SCREENS[0];
   let currentMountingMode = MOUNTING_MODES[0];
+  // Two-step delete for Stored Trips: the Trip whose Delete was tapped once
+  // and now shows "Confirm delete" and "Cancel".
+  let pendingTripDeletionId = null;
 
   return {
     get currentScreen() {
@@ -54,11 +58,21 @@ export function createAppShell(initialScreenId = "start") {
     get currentMountingMode() {
       return currentMountingMode;
     },
+    get pendingTripDeletionId() {
+      return pendingTripDeletionId;
+    },
     screens: SCREENS,
     mountingModes: MOUNTING_MODES,
     goToScreen(screenId) {
       currentScreen = findScreen(screenId) ?? currentScreen;
+      pendingTripDeletionId = null;
       return currentScreen;
+    },
+    requestTripDeletion(tripId) {
+      pendingTripDeletionId = tripId ?? null;
+    },
+    cancelTripDeletion() {
+      pendingTripDeletionId = null;
     },
     selectMountingMode(mountingModeId) {
       currentMountingMode = findMountingMode(mountingModeId) ?? currentMountingMode;
@@ -82,8 +96,11 @@ function findMountingMode(mountingModeId) {
 }
 
 export function renderAppShell(shell = createAppShell(), permissionDiagnostics = null, tripRecording = null) {
+  const calibration = shell.currentScreen.id === "start" ? (tripRecording?.calibration ?? null) : null;
+  const calibrating = calibration?.status === "calibrating";
+
   return `
-    <section class="${renderPanelClass(shell, tripRecording?.comfortSignal)}" aria-labelledby="screen-title">
+    <section class="${escapeHtml(renderPanelClass(shell, tripRecording?.comfortSignal))}" aria-labelledby="screen-title">
       <header class="app-header">
         <div class="brand-mark" aria-hidden="true">BI</div>
         <div>
@@ -92,13 +109,107 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
         </div>
       </header>
       <p class="screen-copy">${shell.currentScreen.body}</p>
-      ${renderMountingModes(shell)}
-      ${renderPermissionDiagnostics(shell, permissionDiagnostics)}
-      ${renderTripRecovery(shell, tripRecording?.recovery)}
-      ${renderTripRecordingStatus(shell, tripRecording?.activeTrip, tripRecording?.wakeLock)}
+      ${renderAppNotices(tripRecording?.error, tripRecording?.notices)}
+      ${renderCalibration(shell, calibration)}
+      ${calibrating ? "" : renderMountingModes(shell)}
+      ${calibrating ? "" : renderPermissionDiagnostics(shell, permissionDiagnostics)}
+      ${calibration ? "" : renderTripRecovery(shell, tripRecording?.recovery)}
+      ${calibration ? "" : renderStoredTrips(shell, tripRecording?.storedTrips)}
+      ${renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock)}
       ${renderComfortReport(shell, tripRecording?.activeTrip)}
       ${renderScreenTabs(shell)}
-      <button class="primary-action" type="button" data-action="primary">${shell.currentScreen.action}</button>
+      ${renderLocationNotice(shell)}
+      ${renderPrimaryAction(shell, calibration)}
+    </section>
+  `;
+}
+
+// While calibrating, Start Trip is disabled; once calibration has warnings,
+// its own actions (Calibrate again, Start anyway) replace Start Trip.
+function renderPrimaryAction(shell, calibration) {
+  if (shell.currentScreen.id === "start" && calibration?.status === "calibrating") {
+    return `<button class="primary-action" type="button" data-action="primary" disabled>Calibrating…</button>`;
+  }
+
+  if (shell.currentScreen.id === "start" && calibration?.status === "needs-decision") {
+    return "";
+  }
+
+  return `<button class="primary-action" type="button" data-action="primary">${shell.currentScreen.action}</button>`;
+}
+
+function renderCalibration(shell, calibration) {
+  if (shell.currentScreen.id !== "start" || !calibration) {
+    return "";
+  }
+
+  if (calibration.status === "calibrating") {
+    return `
+    <section class="calibration" role="status" aria-live="polite" aria-label="Calibration">
+      <h2>Calibrating</h2>
+      <p>Keep the car stopped and the phone still.</p>
+    </section>
+  `;
+  }
+
+  const warnings = calibration.result?.warnings ?? [];
+
+  return `
+    <section class="calibration" role="status" aria-live="polite" aria-label="Calibration">
+      <h2>Calibration warnings</h2>
+      <ul class="calibration-warnings">
+        ${warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}
+      </ul>
+      <p>Calibrate again, or start anyway: the Trusted View will then give Comfort Events less influence.</p>
+      <div class="calibration-actions">
+        <button type="button" data-calibration="again">Calibrate again</button>
+        <button type="button" data-calibration="start-anyway">Start anyway (lower confidence)</button>
+      </div>
+    </section>
+  `;
+}
+
+/**
+ * The parts of the recording screen that change while a Trip records: the
+ * panel class (Comfort Signal) and the recording status list. The render
+ * scheduler patches only these, so the Finish button and the rest of the
+ * screen are not recreated on every tick (a recreated button can swallow a
+ * tap whose pointerdown and pointerup land on different elements).
+ */
+export function renderRecordingLiveView(shell, tripRecording = null) {
+  return {
+    panelClass: renderPanelClass(shell, tripRecording?.comfortSignal),
+    statusHtml: renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock).trim(),
+  };
+}
+
+const STORAGE_STATUS_LABELS = {
+  saved: "Saved",
+  // Calm wording: nothing is lost yet; Event Motion Detail may be reduced.
+  tight: "Tight",
+  "memory-only": "Memory only",
+  failed: "Not saved",
+};
+
+export function formatActionError(error) {
+  const detail = error?.message || (typeof error === "string" ? error : "");
+  const suffix = detail ? ` (${String(detail).slice(0, 160)})` : "";
+
+  return `That did not work${suffix}. You can try again.`;
+}
+
+function renderAppNotices(error, notices = []) {
+  const messages = (notices ?? []).filter(Boolean);
+
+  if (!error && messages.length === 0) {
+    return "";
+  }
+
+  return `
+    <section class="app-notices" role="status" aria-live="polite" aria-label="Notices">
+      ${error ? `<p class="app-notice app-notice-error">${escapeHtml(error)}</p>` : ""}
+      ${messages.map((message) => `<p class="app-notice">${escapeHtml(message)}</p>`).join("")}
+      <button class="app-notice-dismiss" type="button" data-action="dismiss-notices">Dismiss</button>
     </section>
   `;
 }
@@ -171,7 +282,7 @@ function renderPermissionDiagnostics(shell, diagnostics) {
           ([label, value]) => `
             <div class="diagnostic">
               <dt>${label}</dt>
-              <dd>${value}</dd>
+              <dd>${escapeHtml(value)}</dd>
             </div>
           `,
         )
@@ -188,12 +299,12 @@ function renderTripRecovery(shell, recovery) {
   return `
     <section class="trip-recovery" aria-label="Interrupted Trip">
       <h2>Interrupted Trip</h2>
-      <p>Started ${recovery.trip.timestamps.startedAt}</p>
+      <p>Started ${escapeHtml(recovery.trip?.timestamps?.startedAt)}</p>
       <div class="recovery-actions">
         ${recovery.actions
           .map(
             (action) => `
-              <button type="button" data-trip-recovery="${action}">${formatRecoveryAction(action)}</button>
+              <button type="button" data-trip-recovery="${escapeHtml(action)}">${escapeHtml(formatRecoveryAction(action))}</button>
             `,
           )
           .join("")}
@@ -202,30 +313,127 @@ function renderTripRecovery(shell, recovery) {
   `;
 }
 
-function renderTripRecordingStatus(shell, activeTrip, wakeLock) {
-  if (shell.currentScreen.id !== "recording" || !activeTrip) {
+export const LOCATION_NOTICE =
+  "Backseat Inspector records your precise location during a Trip. It stays on this device unless you export it.";
+
+function renderLocationNotice(shell) {
+  if (shell.currentScreen.id !== "start") {
+    return "";
+  }
+
+  return `<p class="location-notice">${escapeHtml(LOCATION_NOTICE)}</p>`;
+}
+
+// `storedTrips` are the store's lightweight summaries (see listTrips() in
+// trip-recorder.js), newest first. Delete takes two taps: the first turns the
+// row's actions into "Confirm delete" and "Cancel".
+function renderStoredTrips(shell, storedTrips) {
+  if (shell.currentScreen.id !== "start") {
+    return "";
+  }
+
+  const trips = Array.isArray(storedTrips) ? storedTrips : [];
+
+  if (trips.length === 0) {
+    return `
+    <section class="stored-trips" aria-label="Stored Trips">
+      <h2>Stored Trips</h2>
+      <p class="stored-trips-empty">No finished Trips are stored on this device yet.</p>
+    </section>
+  `;
+  }
+
+  return `
+    <section class="stored-trips" aria-label="Stored Trips">
+      <h2>Stored Trips</h2>
+      <ul class="stored-trip-list">
+        ${trips.map((trip) => renderStoredTrip(trip, shell.pendingTripDeletionId === trip.tripId)).join("")}
+      </ul>
+    </section>
+  `;
+}
+
+function renderStoredTrip(trip, confirmingDelete) {
+  const tripId = escapeHtml(trip.tripId);
+  const actions = confirmingDelete
+    ? `
+          <button type="button" class="stored-trip-confirm" data-stored-trip="confirm-delete" data-trip-id="${tripId}">Confirm delete</button>
+          <button type="button" data-stored-trip="cancel-delete" data-trip-id="${tripId}">Cancel</button>
+        `
+    : `
+          <button type="button" data-stored-trip="open" data-trip-id="${tripId}">Open</button>
+          <button type="button" data-stored-trip="delete" data-trip-id="${tripId}">Delete</button>
+        `;
+
+  return `
+      <li class="stored-trip">
+        <p class="stored-trip-summary">
+          <time datetime="${escapeHtml(trip.startedAt ?? "")}">${escapeHtml(formatTripStart(trip.startedAt))}</time>
+          · ${escapeHtml(formatDuration(trip.durationSeconds ?? 0))}
+          · ${escapeHtml(formatComfortEventCount(trip.comfortEventCount))}${trip.hasTripReview ? " · Reviewed" : ""}
+        </p>
+        <div class="stored-trip-actions">${actions}</div>
+      </li>
+  `;
+}
+
+// Local date and time as YYYY-MM-DD HH:MM; the raw value when unparseable.
+export function formatTripStart(startedAt) {
+  const date = new Date(startedAt);
+
+  if (typeof startedAt !== "string" || Number.isNaN(date.getTime())) {
+    return startedAt ? String(startedAt) : "Unknown start";
+  }
+
+  const pad = (value) => String(value).padStart(2, "0");
+
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatComfortEventCount(count) {
+  const value = Number.isInteger(count) ? count : 0;
+  return `${value} Comfort ${value === 1 ? "Event" : "Events"}`;
+}
+
+// `recordingStatus` is the recorder's cheap status view (see
+// `recordingStatus()` in trip-recorder.js), not a Trip.
+function renderTripRecordingStatus(shell, recordingStatus, wakeLock) {
+  if (shell.currentScreen.id !== "recording" || !recordingStatus) {
     return "";
   }
 
   const wakeLockStatus = wakeLock?.label ?? "Unavailable";
+  const storageStatus = STORAGE_STATUS_LABELS[recordingStatus.storage] ?? "Not saved yet";
 
   return `
-    <dl class="diagnostics" aria-label="Trip recording status">
+    <dl class="diagnostics" aria-label="Trip recording status" data-region="recording-status">
       <div class="diagnostic">
         <dt>Trip</dt>
-        <dd>${activeTrip.status}</dd>
+        <dd>${escapeHtml(recordingStatus.status)}</dd>
       </div>
       <div class="diagnostic">
-        <dt>Motion Samples</dt>
-        <dd>${activeTrip.streams.motion.length}</dd>
+        <dt>Motion Samples Observed</dt>
+        <dd>${escapeHtml(recordingStatus.motionSamplesObserved ?? 0)}</dd>
+      </div>
+      <div class="diagnostic">
+        <dt>Event Samples Kept</dt>
+        <dd>${escapeHtml(recordingStatus.eventSamplesKept ?? 0)}</dd>
+      </div>
+      <div class="diagnostic">
+        <dt>Comfort Events</dt>
+        <dd>${escapeHtml(recordingStatus.comfortEvents ?? 0)}</dd>
       </div>
       <div class="diagnostic">
         <dt>GPS Samples</dt>
-        <dd>${activeTrip.streams.gps.length}</dd>
+        <dd>${escapeHtml(recordingStatus.gpsSamples ?? 0)}</dd>
+      </div>
+      <div class="diagnostic">
+        <dt>Storage</dt>
+        <dd>${escapeHtml(storageStatus)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Wake Lock</dt>
-        <dd>${wakeLockStatus}</dd>
+        <dd>${escapeHtml(wakeLockStatus)}</dd>
       </div>
     </dl>
   `;
@@ -242,27 +450,27 @@ function renderComfortReport(shell, trip) {
     <dl class="diagnostics" aria-label="Comfort Report GPS summary">
       <div class="diagnostic">
         <dt>Duration</dt>
-        <dd>${formatDuration(report.durationSeconds)}</dd>
+        <dd>${escapeHtml(formatDuration(report.durationSeconds))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Approximate Distance</dt>
-        <dd>${formatDistance(report.gps.approximateDistanceMeters)}</dd>
+        <dd>${escapeHtml(formatDistance(report.gps.approximateDistanceMeters))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Average Speed</dt>
-        <dd>${formatSpeed(report.gps.averageSpeedMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatSpeed(report.gps.averageSpeedMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Maximum Speed</dt>
-        <dd>${formatSpeed(report.gps.maximumSpeedMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatSpeed(report.gps.maximumSpeedMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>GPS Points</dt>
-        <dd>${report.gps.pointCount}</dd>
+        <dd>${escapeHtml(report.gps.pointCount)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Low-accuracy Samples</dt>
-        <dd>${report.gps.lowAccuracySamplePercentage}%</dd>
+        <dd>${escapeHtml(report.gps.lowAccuracySamplePercentage)}%</dd>
       </div>
     </dl>
     ${renderComfortReportViews(report)}
@@ -295,29 +503,33 @@ function renderComfortReportViews(report) {
 function renderComfortReportView(view) {
   return `
     <article class="report-view">
-      <h2>${view.label}</h2>
+      <h2>${escapeHtml(view.label)}</h2>
       ${view.id === "raw" ? renderCapturedData(view.capturedData) : ""}
       <div class="report-view-section">
         <h3>Passenger Comfort</h3>
-        <dl class="diagnostics" aria-label="${view.label} Passenger Comfort">
+        <dl class="diagnostics" aria-label="${escapeHtml(view.label)} Passenger Comfort">
           <div class="diagnostic">
             <dt>Experimental Comfort Index</dt>
-            <dd>${view.passengerComfort.comfortIndex.score}</dd>
+            <dd>${escapeHtml(view.passengerComfort.comfortIndex.score)}</dd>
           </div>
           <div class="diagnostic">
             <dt>Classification</dt>
-            <dd>${view.passengerComfort.comfortIndex.classification}</dd>
+            <dd>${escapeHtml(view.passengerComfort.comfortIndex.classification)}</dd>
+          </div>
+          <div class="diagnostic">
+            <dt>Index version</dt>
+            <dd>${escapeHtml(view.passengerComfort.comfortIndex.version)}</dd>
           </div>
           <div class="diagnostic">
             <dt>Comfort Events</dt>
-            <dd>${view.passengerComfort.eventCount}</dd>
+            <dd>${escapeHtml(view.passengerComfort.eventCount)}</dd>
           </div>
           <div class="diagnostic">
             <dt>Event influence</dt>
-            <dd>${formatMultiplier(view.confidenceAdjustment.eventImpactMultiplier)}</dd>
+            <dd>${escapeHtml(formatMultiplier(view.confidenceAdjustment.eventImpactMultiplier))}</dd>
           </div>
         </dl>
-        <p>${view.confidenceAdjustment.explanation}</p>
+        <p>${escapeHtml(view.confidenceAdjustment.explanation)}</p>
       </div>
       <div class="report-view-section">
         <h3>Driver Control</h3>
@@ -331,14 +543,19 @@ function renderCapturedData(capturedData) {
   return `
     <div class="report-view-section">
       <h3>Captured Data</h3>
+      <p>Raw View uses captured Trip summaries and every detected Comfort Event before confidence weighting. Motion readings outside Comfort Events are counted but not kept.</p>
       <dl class="diagnostics" aria-label="Raw View captured data">
         <div class="diagnostic">
-          <dt>Motion Samples</dt>
-          <dd>${capturedData.motionSampleCount}</dd>
+          <dt>Motion Samples Observed</dt>
+          <dd>${escapeHtml(capturedData.motionSamplesObserved)}</dd>
+        </div>
+        <div class="diagnostic">
+          <dt>Event Samples Kept</dt>
+          <dd>${escapeHtml(capturedData.eventSamplesKept)}</dd>
         </div>
         <div class="diagnostic">
           <dt>GPS Samples</dt>
-          <dd>${capturedData.gpsSampleCount}</dd>
+          <dd>${escapeHtml(capturedData.gpsSampleCount)}</dd>
         </div>
       </dl>
     </div>
@@ -353,7 +570,7 @@ function renderDriverControlSummary(driverControl) {
   return `
     <ul class="driver-control-list">
       ${driverControl.interpretations
-        .map((interpretation) => `<li>${interpretation}</li>`)
+        .map((interpretation) => `<li>${escapeHtml(interpretation)}</li>`)
         .join("")}
     </ul>
   `;
@@ -377,12 +594,12 @@ function renderConfidenceMarkers(confidenceMarkers) {
           .map(
             (marker) => `
               <article class="confidence-marker">
-                <h3>${formatStatus(marker.type)}</h3>
-                <p>${marker.reason}</p>
-                <dl class="diagnostics" aria-label="${formatStatus(marker.type)} confidence marker">
+                <h3>${escapeHtml(formatStatus(marker.type))}</h3>
+                <p>${escapeHtml(marker.reason)}</p>
+                <dl class="diagnostics" aria-label="${escapeHtml(formatStatus(marker.type))} confidence marker">
                   <div class="diagnostic">
                     <dt>Severity</dt>
-                    <dd>${formatStatus(marker.severity)}</dd>
+                    <dd>${escapeHtml(formatStatus(marker.severity))}</dd>
                   </div>
                 </dl>
               </article>
@@ -412,10 +629,10 @@ function renderComfortEvents(events) {
           .map(
             (event) => `
               <article class="comfort-event">
-                <h3>${formatComfortEventType(event.type)}</h3>
-                <p>${event.explanation}</p>
+                <h3>${escapeHtml(formatComfortEventType(event.type))}</h3>
+                <p>${escapeHtml(event.explanation)}</p>
                 ${renderDriverControl(event)}
-                <dl class="diagnostics" aria-label="${formatComfortEventType(event.type)} intensity">
+                <dl class="diagnostics" aria-label="${escapeHtml(formatComfortEventType(event.type))} intensity">
                   ${renderComfortEventMetrics(event)}
                 </dl>
               </article>
@@ -481,7 +698,7 @@ function renderEventLabelControls(events, tripReview) {
 
       return `
         <fieldset class="event-label-control">
-          <legend>${formatComfortEventType(event.type)}</legend>
+          <legend>${escapeHtml(formatComfortEventType(event.type))}</legend>
           ${renderSelectField({
             label: "Event Label",
             name: `eventLabel:${event.eventId}`,
@@ -506,11 +723,11 @@ function renderSavedTripReview(tripReview) {
       <dl class="diagnostics" aria-label="Saved Trip Review summary">
         <div class="diagnostic">
           <dt>Perceived comfort</dt>
-          <dd>${formatStatus(tripReview.overall?.perceivedComfort ?? "")}</dd>
+          <dd>${escapeHtml(formatStatus(tripReview.overall?.perceivedComfort ?? ""))}</dd>
         </div>
         <div class="diagnostic">
           <dt>Perceived app accuracy</dt>
-          <dd>${formatStatus(tripReview.overall?.perceivedAccuracy ?? "")}</dd>
+          <dd>${escapeHtml(formatStatus(tripReview.overall?.perceivedAccuracy ?? ""))}</dd>
         </div>
       </dl>
       ${renderSavedEventLabels(tripReview.eventLabels)}
@@ -532,9 +749,9 @@ function renderSavedEventLabels(eventLabels) {
         .map(
           (eventLabel) => `
             <li>
-              <strong>${formatComfortEventType(eventLabel.eventType)}</strong>:
-              ${formatStatus(eventLabel.label)}
-              ${eventLabel.note ? `<span>${eventLabel.note}</span>` : ""}
+              <strong>${escapeHtml(formatComfortEventType(eventLabel.eventType))}</strong>:
+              ${escapeHtml(formatStatus(eventLabel.label))}
+              ${eventLabel.note ? `<span>${escapeHtml(eventLabel.note)}</span>` : ""}
             </li>
           `,
         )
@@ -548,19 +765,19 @@ function renderSavedReviewText(label, value) {
     return "";
   }
 
-  return `<p><strong>${label}:</strong> ${value}</p>`;
+  return `<p><strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}</p>`;
 }
 
 function renderSelectField({ label, name, options, value }) {
   return `
     <label class="form-field">
-      <span>${label}</span>
-      <select name="${name}">
+      <span>${escapeHtml(label)}</span>
+      <select name="${escapeHtml(name)}">
         <option value="">Choose</option>
         ${options
           .map(
             (option) =>
-              `<option value="${option.value}"${option.value === value ? " selected" : ""}>${option.label}</option>`,
+              `<option value="${escapeHtml(option.value)}"${option.value === value ? " selected" : ""}>${escapeHtml(option.label)}</option>`,
           )
           .join("")}
       </select>
@@ -571,8 +788,8 @@ function renderSelectField({ label, name, options, value }) {
 function renderTextareaField({ label, name, value = "" }) {
   return `
     <label class="form-field">
-      <span>${label}</span>
-      <textarea name="${name}" rows="2">${value ?? ""}</textarea>
+      <span>${escapeHtml(label)}</span>
+      <textarea name="${escapeHtml(name)}" rows="2">${escapeHtml(value)}</textarea>
     </label>
   `;
 }
@@ -586,7 +803,7 @@ function renderDriverControl(event) {
     return "";
   }
 
-  return `<p>${event.driverControl.interpretation}</p>`;
+  return `<p>${escapeHtml(event.driverControl.interpretation)}</p>`;
 }
 
 function renderComfortEventMetrics(event) {
@@ -594,8 +811,8 @@ function renderComfortEventMetrics(event) {
   const sustainedJerkMetric = Number.isFinite(metrics.peakAbsJerkMetersPerSecondCubed)
     ? `
     <div class="diagnostic">
-      <dt>Peak ${metrics.axis} jerk</dt>
-      <dd>${formatJerk(metrics.peakAbsJerkMetersPerSecondCubed)}</dd>
+      <dt>Peak ${escapeHtml(metrics.axis)} jerk</dt>
+      <dd>${escapeHtml(formatJerk(metrics.peakAbsJerkMetersPerSecondCubed))}</dd>
     </div>
   `
     : "";
@@ -604,11 +821,11 @@ function renderComfortEventMetrics(event) {
     return `
       <div class="diagnostic">
         <dt>Peak lateral jerk</dt>
-        <dd>${formatJerk(metrics.peakAbsJerkMetersPerSecondCubed)}</dd>
+        <dd>${escapeHtml(formatJerk(metrics.peakAbsJerkMetersPerSecondCubed))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Lateral change</dt>
-        <dd>${formatAcceleration(metrics.lateralDeltaMetersPerSecondSquared)}</dd>
+        <dd>${escapeHtml(formatAcceleration(metrics.lateralDeltaMetersPerSecondSquared))}</dd>
       </div>
     `;
   }
@@ -617,16 +834,16 @@ function renderComfortEventMetrics(event) {
     return `
       <div class="diagnostic">
         <dt>Peak vertical intensity</dt>
-        <dd>${formatAcceleration(metrics.peakAbsMetersPerSecondSquared)}</dd>
+        <dd>${escapeHtml(formatAcceleration(metrics.peakAbsMetersPerSecondSquared))}</dd>
       </div>
       ${sustainedJerkMetric}
       <div class="diagnostic">
         <dt>Speed at impact</dt>
-        <dd>${formatOptionalSpeed(metrics.speedAtPeakMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatOptionalSpeed(metrics.speedAtPeakMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Event samples</dt>
-        <dd>${metrics.sampleCount}</dd>
+        <dd>${escapeHtml(metrics.sampleCount)}</dd>
       </div>
     `;
   }
@@ -635,37 +852,37 @@ function renderComfortEventMetrics(event) {
     return `
       <div class="diagnostic">
         <dt>Peak vertical intensity</dt>
-        <dd>${formatAcceleration(metrics.peakAbsMetersPerSecondSquared)}</dd>
+        <dd>${escapeHtml(formatAcceleration(metrics.peakAbsMetersPerSecondSquared))}</dd>
       </div>
       ${sustainedJerkMetric}
       <div class="diagnostic">
         <dt>Start speed</dt>
-        <dd>${formatOptionalSpeed(metrics.speedAtStartMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatOptionalSpeed(metrics.speedAtStartMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>End speed</dt>
-        <dd>${formatOptionalSpeed(metrics.speedAtEndMetersPerSecond)}</dd>
+        <dd>${escapeHtml(formatOptionalSpeed(metrics.speedAtEndMetersPerSecond))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Speed response</dt>
-        <dd>${formatStatus(metrics.speedResponse)}</dd>
+        <dd>${escapeHtml(formatStatus(metrics.speedResponse))}</dd>
       </div>
       <div class="diagnostic">
         <dt>Event samples</dt>
-        <dd>${metrics.sampleCount}</dd>
+        <dd>${escapeHtml(metrics.sampleCount)}</dd>
       </div>
     `;
   }
 
   return `
     <div class="diagnostic">
-      <dt>Peak ${metrics.axis} intensity</dt>
-      <dd>${formatAcceleration(metrics.peakAbsMetersPerSecondSquared)}</dd>
+      <dt>Peak ${escapeHtml(metrics.axis)} intensity</dt>
+      <dd>${escapeHtml(formatAcceleration(metrics.peakAbsMetersPerSecondSquared))}</dd>
     </div>
     ${sustainedJerkMetric}
     <div class="diagnostic">
       <dt>Event samples</dt>
-      <dd>${metrics.sampleCount}</dd>
+      <dd>${escapeHtml(metrics.sampleCount)}</dd>
     </div>
   `;
 }
@@ -681,7 +898,9 @@ function formatRecoveryAction(action) {
 }
 
 function formatPermission(diagnostic) {
-  return formatStatus(diagnostic?.permission ?? diagnostic?.availability ?? "unavailable");
+  const status = formatStatus(diagnostic?.permission ?? diagnostic?.availability ?? "unavailable");
+
+  return diagnostic?.message ? `${status} (${diagnostic.message})` : status;
 }
 
 function formatGps(gps) {
@@ -689,7 +908,7 @@ function formatGps(gps) {
     return `Active (${Math.round(gps.accuracyMeters)} m accuracy)`;
   }
 
-  return formatStatus(gps?.permission ?? gps?.availability ?? "unavailable");
+  return formatPermission(gps);
 }
 
 function formatStatus(status) {
@@ -697,7 +916,11 @@ function formatStatus(status) {
     return "Not set";
   }
 
-  const label = status.split("-").join(" ");
+  const label = String(status).split("-").join(" ").trim();
+
+  if (!label) {
+    return "Not set";
+  }
 
   return `${label[0].toUpperCase()}${label.slice(1)}`;
 }

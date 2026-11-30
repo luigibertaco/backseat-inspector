@@ -28,13 +28,46 @@ export function createPermissionFlow(capabilities = {}) {
     snapshot() {
       return structuredClone(state);
     },
+    canRecordMotion() {
+      return canRecordMotion(state);
+    },
+    // Must be called directly from a user gesture handler. iOS only honours
+    // DeviceMotionEvent/DeviceOrientationEvent.requestPermission() while the
+    // gesture is still active, so both are started synchronously, before any
+    // await, motion first. This never rejects: failures are recorded per sensor.
     async requestFromUserAction() {
-      await requestSensorPermission(state.motion, capabilities.motion);
-      await requestSensorPermission(state.orientation, capabilities.orientation);
+      const motionRequest = startSensorPermissionRequest(capabilities.motion);
+      const orientationRequest = startSensorPermissionRequest(capabilities.orientation);
+
+      applySensorResult(state.motion, await motionRequest);
+      applySensorResult(state.orientation, await orientationRequest);
       await requestLocationPermission(state.gps, capabilities.location);
       return this.snapshot();
     },
   };
+}
+
+export function canRecordMotion(diagnostics) {
+  return diagnostics?.motion?.permission === "granted";
+}
+
+export function describeMotionBlock(diagnostics) {
+  const motion = diagnostics?.motion;
+
+  if (canRecordMotion(diagnostics)) {
+    return null;
+  }
+
+  switch (motion?.permission) {
+    case "denied":
+      return "Motion access was not allowed, so the Trip was not started. Allow motion and orientation access for this site in your browser settings, then try again.";
+    case "error":
+      return `Motion access could not be requested, so the Trip was not started (${motion.message ?? "unknown error"}). Try again.`;
+    case "not-requested":
+      return "Motion access has not been requested yet. Press Start Trip to allow it.";
+    default:
+      return "This browser does not provide motion sensors, so a Trip cannot be recorded on this device.";
+  }
 }
 
 function createEventSensorCapability(eventConstructor) {
@@ -81,19 +114,39 @@ function createAvailabilityState(capability) {
   };
 }
 
-async function requestSensorPermission(sensorState, capability) {
+// Calls requestPermission() synchronously and always resolves with a result.
+function startSensorPermissionRequest(capability) {
   if (!capability?.isAvailable) {
-    sensorState.permission = "unavailable";
-    return;
+    return Promise.resolve({ permission: "unavailable" });
   }
 
   if (!capability.requestPermission) {
-    sensorState.permission = "granted";
-    return;
+    return Promise.resolve({ permission: "granted" });
   }
 
-  const permission = await capability.requestPermission();
-  sensorState.permission = permission === "granted" ? "granted" : "denied";
+  try {
+    return Promise.resolve(capability.requestPermission()).then(
+      (permission) => ({ permission: permission === "granted" ? "granted" : "denied" }),
+      (error) => ({ permission: "error", message: describeError(error) }),
+    );
+  } catch (error) {
+    return Promise.resolve({ permission: "error", message: describeError(error) });
+  }
+}
+
+function applySensorResult(sensorState, result) {
+  sensorState.permission = result.permission;
+
+  if (result.message) {
+    sensorState.message = result.message;
+  } else {
+    delete sensorState.message;
+  }
+}
+
+function describeError(error) {
+  const message = error?.message || error?.name || (typeof error === "string" ? error : "");
+  return message ? String(message).slice(0, 160) : "Permission request failed";
 }
 
 async function requestLocationPermission(gpsState, capability) {
@@ -108,8 +161,10 @@ async function requestLocationPermission(gpsState, capability) {
     gpsState.permission = "granted";
     gpsState.active = true;
     gpsState.accuracyMeters = position?.coords?.accuracy ?? null;
-  } catch {
-    gpsState.permission = "denied";
+    delete gpsState.message;
+  } catch (error) {
+    gpsState.permission = error?.code === 1 || !error?.code ? "denied" : "error";
+    gpsState.message = describeError(error);
     gpsState.active = false;
     gpsState.accuracyMeters = null;
   }

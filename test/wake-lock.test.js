@@ -63,6 +63,90 @@ test("wake lock controller reacquires a released wake lock when the page becomes
   assert.equal(controller.snapshot().state, "active");
 });
 
+test("wake lock controller does not reacquire after the app releases it", async () => {
+  const document = createFakeDocument();
+  const requests = [];
+  const controller = createWakeLockController({
+    document,
+    wakeLock: {
+      request: async (type) => {
+        requests.push(type);
+        return createWakeLockSentinel();
+      },
+    },
+  });
+
+  controller.bindVisibilityRecovery();
+  await controller.request();
+  await controller.release();
+
+  document.visibilityState = "hidden";
+  document.emit("visibilitychange");
+  document.visibilityState = "visible";
+  document.emit("visibilitychange");
+  await document.flushAsyncHandlers();
+  await controller.recoverIfVisible();
+
+  assert.deepEqual(requests, ["screen"]);
+  assert.equal(controller.snapshot().state, "released");
+});
+
+test("wake lock controller removes its visibility listener on release", async () => {
+  const document = createFakeDocument();
+  const controller = createWakeLockController({
+    document,
+    wakeLock: { request: async () => createWakeLockSentinel() },
+  });
+
+  controller.bindVisibilityRecovery();
+  controller.bindVisibilityRecovery();
+
+  assert.equal(document.listenerCount("visibilitychange"), 1);
+
+  await controller.request();
+  await controller.release();
+
+  assert.equal(document.listenerCount("visibilitychange"), 0);
+});
+
+test("wake locks for successive trips do not accumulate visibility listeners", async () => {
+  const document = createFakeDocument();
+  const wakeLock = { request: async () => createWakeLockSentinel() };
+
+  for (let trip = 0; trip < 3; trip += 1) {
+    const controller = createWakeLockController({ document, wakeLock });
+
+    controller.bindVisibilityRecovery();
+    await controller.request();
+
+    assert.equal(document.listenerCount("visibilitychange"), 1);
+
+    await controller.release();
+  }
+
+  assert.equal(document.listenerCount("visibilitychange"), 0);
+});
+
+test("wake lock controller releases a lock granted after the app already released it", async () => {
+  const sentinel = createWakeLockSentinel();
+  let grant;
+  const controller = createWakeLockController({
+    wakeLock: {
+      request: () => new Promise((resolve) => {
+        grant = resolve;
+      }),
+    },
+  });
+
+  const pendingRequest = controller.request();
+  await controller.release();
+  grant(sentinel);
+  await pendingRequest;
+
+  assert.equal(sentinel.released, true);
+  assert.equal(controller.snapshot().state, "released");
+});
+
 function createWakeLockSentinel() {
   const listeners = new Map();
 
@@ -73,7 +157,9 @@ function createWakeLockSentinel() {
     releaseFromBrowser() {
       listeners.get("release")?.();
     },
+    released: false,
     async release() {
+      this.released = true;
       this.releaseFromBrowser();
     },
   };
@@ -86,13 +172,25 @@ function createFakeDocument() {
   return {
     visibilityState: "visible",
     addEventListener(type, listener) {
-      listeners.set(type, listener);
+      if (!listeners.has(type)) {
+        listeners.set(type, new Set());
+      }
+
+      listeners.get(type).add(listener);
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener);
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size ?? 0;
     },
     emit(type) {
-      const result = listeners.get(type)?.();
+      for (const listener of listeners.get(type) ?? []) {
+        const result = listener();
 
-      if (result?.then) {
-        pending.push(result);
+        if (result?.then) {
+          pending.push(result);
+        }
       }
     },
     async flushAsyncHandlers() {

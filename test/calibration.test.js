@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { calibrateStoppedPhone } from "../src/calibration.js";
+import { calibrateStoppedPhone, createTripCalibration } from "../src/calibration.js";
 
 function stableHorizontalSamples() {
   return Array.from({ length: 16 }, (_, index) => ({
@@ -106,4 +106,81 @@ test("calibration marks data when the stopped phone moves or slips during setup"
   assert.equal(calibration.confidenceMarkers[0].type, "moved-phone");
   assert.equal(calibration.confidenceMarkers[0].severity, "high");
   assert.ok(calibration.placement.driftDegrees > 10);
+});
+
+test("calibration with no samples is low confidence with a calibration-insufficient marker and no NaN", () => {
+  for (const samples of [[], undefined]) {
+    const calibration = calibrateStoppedPhone({ mountingMode: "fixed-mount", samples });
+
+    assert.equal(calibration.confidence, "low");
+    assert.equal(calibration.canStartHighConfidence, false);
+    assert.equal(calibration.sampleCount, 0);
+    assert.match(calibration.warnings[0], /No motion readings/);
+    assert.deepEqual(
+      calibration.confidenceMarkers.map(({ type, severity }) => ({ type, severity })),
+      [{ type: "calibration-insufficient", severity: "medium" }],
+    );
+    assert.deepEqual(calibration.placement, { levelDegrees: null, driftDegrees: null, gravity: null });
+    assert.deepEqual(calibration.stability, { rmsNoise: null });
+    assert.doesNotMatch(JSON.stringify(calibration), /NaN/);
+  }
+});
+
+test("calibration with too few usable samples is insufficient, ignoring readings without gravity", () => {
+  const samples = [
+    ...stableHorizontalSamples().slice(0, 9),
+    { timestamp: 2_000, accelerationIncludingGravity: null },
+    { timestamp: 2_100, accelerationIncludingGravity: { x: null, y: null, z: null } },
+    { timestamp: 2_200 },
+  ];
+  const calibration = calibrateStoppedPhone({ mountingMode: "horizontal-console", samples });
+
+  assert.equal(calibration.confidence, "low");
+  assert.equal(calibration.sampleCount, 9);
+  assert.match(calibration.warnings[0], /Too few motion readings/);
+  assert.equal(calibration.confidenceMarkers[0].type, "calibration-insufficient");
+  assert.equal(calibration.placement.levelDegrees, null);
+});
+
+test("calibration with readings but no usable gravity is insufficient instead of NaN", () => {
+  const samples = Array.from({ length: 12 }, (_, index) => ({
+    timestamp: index * 100,
+    accelerationIncludingGravity: { x: 0, y: 0, z: 0 },
+  }));
+  const calibration = calibrateStoppedPhone({ mountingMode: "fixed-mount", samples });
+
+  assert.equal(calibration.confidence, "low");
+  assert.equal(calibration.confidenceMarkers[0].type, "calibration-insufficient");
+  assert.doesNotMatch(JSON.stringify(calibration), /NaN/);
+});
+
+test("ten usable samples are enough for a full calibration that reports its sample count", () => {
+  const calibration = calibrateStoppedPhone({
+    mountingMode: "horizontal-console",
+    samples: stableHorizontalSamples().slice(0, 10),
+  });
+
+  assert.equal(calibration.confidence, "high");
+  assert.equal(calibration.sampleCount, 10);
+});
+
+test("the Trip calibration keeps placement, stability, sample count and warnings, not markers", () => {
+  const calibration = calibrateStoppedPhone({
+    mountingMode: "horizontal-console",
+    samples: unstableHorizontalSamples(),
+  });
+  const tripCalibration = createTripCalibration(calibration);
+
+  assert.deepEqual(Object.keys(tripCalibration).sort(), [
+    "confidence",
+    "mountingMode",
+    "placement",
+    "sampleCount",
+    "stability",
+    "warnings",
+  ]);
+  assert.equal(tripCalibration.confidence, "low");
+  assert.deepEqual(tripCalibration.warnings, calibration.warnings);
+  assert.notEqual(tripCalibration.placement, calibration.placement, "copied");
+  assert.equal(createTripCalibration(null), null);
 });

@@ -9,8 +9,8 @@ A post-trip summary of passenger comfort, detected comfort events, confidence ma
 _Avoid_: Driver score, safety report, driving evaluation
 
 **Raw View**:
-The Comfort Report view that includes all captured data and all detected Comfort Events.
-_Avoid_: Unfiltered report
+The Comfort Report view that shows captured Trip summaries and all detected Comfort Events before confidence weighting. It does not mean every raw sensor sample.
+_Avoid_: Unfiltered report, raw motion stream
 
 **Trusted View**:
 The Comfort Report view that applies confidence markers to reduce the influence of low-confidence data without deleting it.
@@ -23,6 +23,10 @@ _Avoid_: Drive, recording session
 **Comfort Event**:
 A time-bounded moment or segment during a trip that contributes to passenger discomfort.
 _Avoid_: Violation, infraction, safety incident
+
+**Event Motion Detail**:
+The bounded set of motion readings retained before, during, and after a Comfort Event as evidence for why it was detected. Motion readings outside Comfort Events are not kept.
+_Avoid_: Raw motion, motion stream, full motion history
 
 **Confidence Marker**:
 A label on trip data that indicates reduced trust in sensor, location, calibration, or phone-placement quality.
@@ -64,6 +68,7 @@ _Avoid_: Event feedback, correction
 - A **Trip** contains zero or more **Confidence Markers**.
 - A **Trip** may show a **Comfort Signal** while recording.
 - A **Trusted View** uses **Confidence Markers** to reduce the influence of low-confidence data.
+- A **Comfort Event** may have **Event Motion Detail**; a **Trip** does not keep motion readings outside it.
 - A **Comfort Event** may be a hard braking, strong acceleration, uncomfortable turn, vertical impact, or rough-road segment.
 - A **Trip Review** contains zero or more **Event Labels**.
 - An **Event Label** belongs to exactly one **Comfort Event**.
@@ -77,3 +82,4 @@ _Avoid_: Event feedback, correction
 
 - "report", "raw report", and "filtered report" are views or descriptions of a **Comfort Report**, not separate domain concepts.
 - "filtered" does not mean deleting low-confidence data; use **Trusted View** for confidence-weighted interpretation.
+- "raw motion" does not mean a full Trip-length motion history; the app does not keep one. Use **Event Motion Detail** for retained motion readings around a **Comfort Event**.

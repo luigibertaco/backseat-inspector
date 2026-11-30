@@ -1,89 +1,58 @@
-import { createAppShell, renderAppShell } from "./app-shell.js";
+import { collectCalibrationSamples } from "./calibration-capture.js";
+import { createAppShell, renderAppShell, renderRecordingLiveView } from "./app-shell.js";
 import { createComfortReport } from "./comfort-report.js";
-import { createComfortSignal } from "./comfort-signal.js";
+import { bindTripPersistenceLifecycle } from "./page-lifecycle.js";
 import { createBrowserPermissionFlow } from "./permissions.js";
+import { createEpochClock } from "./sensor-normalization.js";
+import { createBrowserTripCapture } from "./trip-capture.js";
 import { createTripDatasetExportJson } from "./trip-export.js";
 import {
   createLocalStorageTripStore,
-  createTripRecorder,
+  createResilientStorage,
   getOrCreateLocalDeviceId,
-  recoverInterruptedTrip,
-  saveTripReview,
 } from "./trip-recorder.js";
 import { createTripReviewFromFormData } from "./trip-review.js";
+import { createTripSession } from "./trip-session.js";
 import { createBrowserWakeLockController } from "./wake-lock.js";
 
+// DOM wiring only: the Trip lifecycle lives in createTripSession.
 const app = document.querySelector("#app");
 const shell = createAppShell();
 const permissionFlow = createBrowserPermissionFlow(globalThis);
-const tripStore = createLocalStorageTripStore(globalThis.localStorage);
-const deviceId = getOrCreateLocalDeviceId(globalThis.localStorage);
-let recorder = null;
-let activeTrip = null;
-let tripRecovery = await recoverInterruptedTrip({ store: tripStore });
-let capture = null;
-let comfortSignal = null;
-let comfortSignalTimer = null;
-let wakeLock = null;
+const storage = createResilientStorage(() => globalThis.localStorage);
+const tripStore = createLocalStorageTripStore(storage);
+let lastLiveStatusHtml = null;
+const session = createTripSession({
+  permissionFlow,
+  store: tripStore,
+  deviceId: getOrCreateLocalDeviceId(storage),
+  clock: createEpochClock(),
+  navigate: (screenId) => shell.goToScreen(screenId),
+  requestFullRender: render,
+  renderLive,
+  createCapture: (options) => createBrowserTripCapture({ ...options, browser: globalThis }),
+  collectCalibrationSamples: (options) => collectCalibrationSamples({ ...options, browser: globalThis }),
+  createWakeLock: (options) => createBrowserWakeLockController(globalThis, options),
+});
+
+await session.initialize();
 
 if (app) {
   render();
 
-  app.addEventListener("click", async (event) => {
+  app.addEventListener("click", (event) => {
     const control = event.target.closest("button");
 
     if (!control) {
       return;
     }
 
-    if (control.dataset.screen) {
-      shell.goToScreen(control.dataset.screen);
-      render();
-      return;
-    }
-
-    if (control.dataset.mountingMode) {
-      shell.selectMountingMode(control.dataset.mountingMode);
-      render();
-      return;
-    }
-
-    if (control.dataset.tripRecovery) {
-      control.disabled = true;
-      await applyTripRecovery(control.dataset.tripRecovery);
-      render();
-      return;
-    }
-
-    if (control.dataset.action === "export-json") {
-      control.disabled = true;
-      exportActiveTripDataset(globalThis, activeTrip);
-      control.disabled = false;
-      return;
-    }
-
-    if (control.dataset.action === "primary" && shell.currentScreen.id === "start") {
-      control.disabled = true;
-      await permissionFlow.requestFromUserAction();
-      await startTrip();
-      render();
-      return;
-    }
-
-    if (control.dataset.action === "primary" && shell.currentScreen.id === "recording") {
-      control.disabled = true;
-      await finishTrip();
-      render();
-      return;
-    }
-
-    if (control.dataset.action === "primary") {
-      shell.activatePrimaryAction();
-      render();
-    }
+    // handleClick must run synchronously up to its session command so the
+    // permission request stays inside the user gesture.
+    runUserAction(control, () => handleClick(control));
   });
 
-  app.addEventListener("submit", async (event) => {
+  app.addEventListener("submit", (event) => {
     const form = event.target.closest("[data-trip-review='form']");
 
     if (!form) {
@@ -91,94 +60,158 @@ if (app) {
     }
 
     event.preventDefault();
-    await submitTripReview(form);
+    runUserAction(form.querySelector("[data-trip-review-action='save']"), () =>
+      submitTripReview(form),
+    );
   });
+}
+
+// Leaving the page is the likeliest interruption, so checkpoint the motion
+// summary right away instead of waiting for the next summary interval.
+bindTripPersistenceLifecycle({
+  document: globalThis.document,
+  window: globalThis,
+  getRecorder: () => session.recorder,
+});
+
+async function runUserAction(control, action) {
+  try {
+    await action();
+  } catch (error) {
+    session.reportActionError(error);
+  } finally {
+    if (control) {
+      control.disabled = false;
+    }
+
+    render();
+  }
+}
+
+const CALIBRATION_COMMANDS = {
+  // Uses the mounting mode selected now, so it can be changed after a warning.
+  again: () => session.calibrateAgain({ mountingMode: shell.currentMountingMode.id }),
+  "start-anyway": () => session.startAnyway(),
+};
+
+const RECOVERY_COMMANDS = {
+  continue: () => session.continueInterrupted(),
+  finish: () => session.finishRecovered(),
+  discard: () => session.discardRecovered(),
+};
+
+// Delete takes two taps: "delete" only asks for confirmation (in-app, so it
+// works under the Content Security Policy and without window.confirm).
+const STORED_TRIP_COMMANDS = {
+  open: (tripId) => session.openStoredTrip(tripId),
+  delete: (tripId) => shell.requestTripDeletion(tripId),
+  "cancel-delete": () => shell.cancelTripDeletion(),
+  "confirm-delete": async (tripId) => {
+    shell.cancelTripDeletion();
+    await session.deleteStoredTrip(tripId);
+  },
+};
+
+async function handleClick(control) {
+  if (control.dataset.action === "dismiss-notices") {
+    session.dismissNotices();
+    return;
+  }
+
+  if (control.dataset.screen) {
+    shell.goToScreen(control.dataset.screen);
+    render();
+    return;
+  }
+
+  if (control.dataset.mountingMode) {
+    shell.selectMountingMode(control.dataset.mountingMode);
+    render();
+    return;
+  }
+
+  if (control.dataset.tripRecovery) {
+    control.disabled = true;
+    await RECOVERY_COMMANDS[control.dataset.tripRecovery]?.();
+    render();
+    return;
+  }
+
+  if (control.dataset.storedTrip) {
+    control.disabled = true;
+    await STORED_TRIP_COMMANDS[control.dataset.storedTrip]?.(control.dataset.tripId);
+    return;
+  }
+
+  if (control.dataset.calibration) {
+    control.disabled = true;
+    await CALIBRATION_COMMANDS[control.dataset.calibration]?.();
+    return;
+  }
+
+  if (control.dataset.action === "export-json") {
+    control.disabled = true;
+    exportActiveTripDataset(globalThis, session.state.activeTrip);
+    control.disabled = false;
+    return;
+  }
+
+  if (control.dataset.action === "primary" && shell.currentScreen.id === "start") {
+    control.disabled = true;
+    await session.start({ mountingMode: shell.currentMountingMode.id });
+    return;
+  }
+
+  if (control.dataset.action === "primary" && shell.currentScreen.id === "recording") {
+    control.disabled = true;
+    // The session ignores a tap while it is already finishing.
+    await session.finish();
+    return;
+  }
+
+  if (control.dataset.action === "primary") {
+    shell.activatePrimaryAction();
+    render();
+  }
 }
 
 function render() {
   if (app) {
-    app.innerHTML = renderAppShell(shell, permissionFlow.snapshot(), {
-      recovery: tripRecovery,
-      activeTrip,
-      comfortSignal: comfortSignal?.snapshot(),
-      wakeLock: wakeLock?.snapshot(),
-    });
+    app.innerHTML = renderAppShell(shell, permissionFlow.snapshot(), session.state);
     app.querySelector("[aria-pressed='true']")?.focus();
   }
+
+  // A full render supersedes any pending live render.
+  session.cancelLiveRender();
+  lastLiveStatusHtml = null;
 }
 
-async function startTrip() {
-  recorder = createTripRecorder({
-    store: tripStore,
-    deviceId,
-  });
-  activeTrip = await recorder.startTrip({
-    mountingMode: shell.currentMountingMode.id,
-  });
-  comfortSignal = createComfortSignal();
-  startComfortSignalDecay();
-  tripRecovery = await recoverInterruptedTrip({ store: tripStore });
-  capture = createBrowserTripCapture(globalThis, recorder, updateActiveTrip, comfortSignal);
-  capture.start();
-  wakeLock = createBrowserWakeLockController(globalThis, { onChange: render });
-  wakeLock.bindVisibilityRecovery();
-  await wakeLock.request();
-  shell.goToScreen("recording");
-}
-
-async function finishTrip() {
-  capture?.stop();
-  capture = null;
-  stopComfortSignalDecay();
-  await wakeLock?.release();
-  wakeLock = null;
-
-  if (recorder) {
-    activeTrip = await recorder.finishTrip();
-  }
-
-  recorder = null;
-  comfortSignal = null;
-  tripRecovery = await recoverInterruptedTrip({ store: tripStore });
-  shell.goToScreen("comfort-report");
-}
-
-async function applyTripRecovery(action) {
-  if (!tripRecovery?.hasInterruptedTrip) {
+// Patches the recording screen in place instead of replacing app.innerHTML,
+// so the Finish button keeps its identity and taps are not lost mid-gesture.
+// Does nothing off the recording screen: live updates must not re-render a
+// screen while a user action (such as Start) is still running on it.
+function renderLive() {
+  if (!app || shell.currentScreen.id !== "recording") {
     return;
   }
 
-  if (action === "continue") {
-    recorder = await tripRecovery.continueTrip();
-    activeTrip = recorder.snapshot();
-    comfortSignal = createComfortSignal();
-    startComfortSignalDecay();
-    capture = createBrowserTripCapture(globalThis, recorder, updateActiveTrip, comfortSignal);
-    capture.start();
-    wakeLock = createBrowserWakeLockController(globalThis, { onChange: render });
-    wakeLock.bindVisibilityRecovery();
-    await wakeLock.request();
-    shell.goToScreen("recording");
+  const panel = app.querySelector(".app-panel");
+  const statusRegion = app.querySelector("[data-region='recording-status']");
+
+  if (!panel || !statusRegion) {
+    render();
     return;
   }
 
-  if (action === "finish") {
-    activeTrip = await tripRecovery.finishTrip();
-    comfortSignal = null;
-    stopComfortSignalDecay();
-    tripRecovery = await recoverInterruptedTrip({ store: tripStore });
-    shell.goToScreen("comfort-report");
-    return;
+  const { panelClass, statusHtml } = renderRecordingLiveView(shell, session.state);
+
+  if (panel.className !== panelClass) {
+    panel.className = panelClass;
   }
 
-  if (action === "discard") {
-    await tripRecovery.discardTrip();
-    activeTrip = null;
-    recorder = null;
-    comfortSignal = null;
-    stopComfortSignalDecay();
-    wakeLock = null;
-    tripRecovery = await recoverInterruptedTrip({ store: tripStore });
+  if (statusHtml !== lastLiveStatusHtml) {
+    statusRegion.outerHTML = statusHtml;
+    lastLiveStatusHtml = statusHtml;
   }
 }
 
@@ -203,7 +236,7 @@ function exportActiveTripDataset(browser, trip) {
 }
 
 async function submitTripReview(form) {
-  if (!activeTrip || activeTrip.status !== "finished") {
+  if (!session.hasFinishedTrip) {
     return;
   }
 
@@ -211,111 +244,10 @@ async function submitTripReview(form) {
 
   control.disabled = true;
 
-  const report = createComfortReport(activeTrip);
   const review = createTripReviewFromFormData({
-    report,
+    report: createComfortReport(session.state.activeTrip),
     formData: new FormData(form),
   });
 
-  activeTrip = await saveTripReview({
-    store: tripStore,
-    tripId: activeTrip.tripId,
-    review,
-  });
-
-  render();
-}
-
-function updateActiveTrip() {
-  activeTrip = recorder?.snapshot() ?? activeTrip;
-  render();
-}
-
-function createBrowserTripCapture(browser, tripRecorder, onSample, signal = null) {
-  let gpsWatchId = null;
-  const motionHandler = (event) => {
-    const sample = normalizeMotionEvent(event);
-    signal?.observeMotionSample(sample);
-    void tripRecorder.recordMotionSample(sample).then(onSample);
-  };
-
-  return {
-    start() {
-      browser.addEventListener?.("devicemotion", motionHandler);
-
-      if (browser.navigator?.geolocation?.watchPosition) {
-        gpsWatchId = browser.navigator.geolocation.watchPosition((position) => {
-          void tripRecorder.recordGpsSample(normalizeGpsPosition(position)).then(onSample);
-        });
-      }
-    },
-    stop() {
-      browser.removeEventListener?.("devicemotion", motionHandler);
-
-      if (gpsWatchId !== null && browser.navigator?.geolocation?.clearWatch) {
-        browser.navigator.geolocation.clearWatch(gpsWatchId);
-      }
-    },
-  };
-}
-
-function startComfortSignalDecay() {
-  stopComfortSignalDecay();
-  comfortSignalTimer = globalThis.setInterval?.(() => {
-    comfortSignal?.tick(globalThis.performance?.now?.() ?? Date.now());
-    render();
-  }, 250);
-}
-
-function stopComfortSignalDecay() {
-  if (comfortSignalTimer !== null) {
-    globalThis.clearInterval?.(comfortSignalTimer);
-    comfortSignalTimer = null;
-  }
-}
-
-function normalizeMotionEvent(event) {
-  return {
-    timestamp: event.timeStamp,
-    acceleration: normalizeVector(event.acceleration),
-    accelerationIncludingGravity: normalizeVector(event.accelerationIncludingGravity),
-    rotationRate: normalizeRotation(event.rotationRate),
-    intervalMs: event.interval ?? null,
-  };
-}
-
-function normalizeGpsPosition(position) {
-  return {
-    timestamp: position.timestamp,
-    latitude: position.coords.latitude,
-    longitude: position.coords.longitude,
-    altitude: position.coords.altitude,
-    speedMetersPerSecond: position.coords.speed,
-    headingDegrees: position.coords.heading,
-    accuracyMeters: position.coords.accuracy,
-  };
-}
-
-function normalizeVector(vector) {
-  if (!vector) {
-    return null;
-  }
-
-  return {
-    x: vector.x ?? null,
-    y: vector.y ?? null,
-    z: vector.z ?? null,
-  };
-}
-
-function normalizeRotation(rotationRate) {
-  if (!rotationRate) {
-    return null;
-  }
-
-  return {
-    alpha: rotationRate.alpha ?? null,
-    beta: rotationRate.beta ?? null,
-    gamma: rotationRate.gamma ?? null,
-  };
+  await session.saveTripReview(review);
 }

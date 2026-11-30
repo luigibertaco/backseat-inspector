@@ -294,7 +294,9 @@ h1 {
   display: block;
 }
 
-.trip-recovery {
+.calibration,
+.trip-recovery,
+.stored-trips {
   display: grid;
   gap: 12px;
   padding: 14px;
@@ -303,27 +305,46 @@ h1 {
   background: #fbfcfa;
 }
 
+.calibration h2,
+.calibration p,
+.calibration-warnings,
 .trip-recovery h2,
-.trip-recovery p {
+.trip-recovery p,
+.stored-trips h2,
+.stored-trips p {
   margin: 0;
 }
 
-.trip-recovery h2 {
+.calibration h2,
+.trip-recovery h2,
+.stored-trips h2 {
   font-size: 1rem;
 }
 
-.trip-recovery p {
+.calibration-warnings {
+  padding-left: 1.2em;
+  line-height: 1.45;
+}
+
+.calibration p,
+.trip-recovery p,
+.stored-trips p,
+.location-notice {
   color: #46524c;
   font-size: 0.9rem;
 }
 
-.recovery-actions {
+.calibration-actions,
+.recovery-actions,
+.stored-trip-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
 
-.recovery-actions button {
+.calibration-actions button,
+.recovery-actions button,
+.stored-trip-actions button {
   min-height: 40px;
   padding: 0 12px;
   border: 1px solid #c9d4ca;
@@ -331,6 +352,35 @@ h1 {
   background: #ffffff;
   color: #344139;
   cursor: pointer;
+}
+
+.stored-trip-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stored-trip {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #e3e9e4;
+}
+
+.stored-trip:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.stored-trip-actions .stored-trip-confirm {
+  border-color: #b9897f;
+  color: #7a3b2e;
+}
+
+.location-notice {
+  margin: 0;
 }
 
 .screen-tab,
@@ -402,4 +452,32 @@ h1 {
   .diagnostics {
     grid-template-columns: 1fr;
   }
+}
+
+.app-notices {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border: 1px solid #c9d1c2;
+  border-radius: 8px;
+  background: #f3f5ee;
+}
+
+.app-notice {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.app-notice-error {
+  color: #6b3a1f;
+}
+
+.app-notice-dismiss {
+  justify-self: start;
+  padding: 6px 12px;
+  border: 1px solid #b9c4bb;
+  border-radius: 6px;
+  background: #fff;
+  color: inherit;
+  cursor: pointer;
 }

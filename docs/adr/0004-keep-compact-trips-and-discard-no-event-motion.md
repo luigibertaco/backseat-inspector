@@ -1,0 +1,3 @@
+# Keep compact Trips and discard no-event motion readings
+
+Storing every motion reading as a Trip-length raw motion stream froze the Trip screen within seconds on a phone, so Trips use schema version "2": ordinary no-event motion readings are transient capture input, consumed by the Comfort Signal, Comfort Event detection, and captured motion summaries, then discarded. The preserved Trip facts are full GPS samples (ADR 0001 still applies), Comfort Events with bounded Event Motion Detail, captured summaries, Trip Reviews, and Confidence Markers, and the active Trip JSON is held to a 2 MB budget by reducing Event Motion Detail first. We accept that Comfort Events cannot be re-detected from stored data and that older schema "1" Trips are discarded on upgrade.

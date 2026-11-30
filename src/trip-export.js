@@ -1,8 +1,9 @@
-import { createComfortReport } from "./comfort-report.js";
+import { COMFORT_EVENT_ALGORITHM } from "./comfort-events.js";
+import { COMFORT_INDEX_MODEL, createComfortReport } from "./comfort-report.js";
+import { createMotionSummary } from "./motion-summary.js";
+import { TRIP_SCHEMA_VERSION } from "./trip-recorder.js";
 
-const DEFAULT_ALGORITHM_VERSION = "comfort-v1";
-
-export function createTripDatasetExport(trip, { algorithmVersion = DEFAULT_ALGORITHM_VERSION } = {}) {
+export function createTripDatasetExport(trip, { algorithmVersion = COMFORT_EVENT_ALGORITHM.version } = {}) {
   if (trip?.status !== "finished") {
     throw new Error("Trip dataset export requires a finished Trip.");
   }
@@ -10,18 +11,28 @@ export function createTripDatasetExport(trip, { algorithmVersion = DEFAULT_ALGOR
   const comfortReport = createComfortReport(trip);
 
   return {
-    schemaVersion: trip.schemaVersion ?? "1",
+    schemaVersion: trip.schemaVersion ?? TRIP_SCHEMA_VERSION,
     algorithmVersion,
+    // Comfort Index model the export's Comfort Report was scored with.
+    comfortIndexVersion: COMFORT_INDEX_MODEL.version,
     tripId: trip.tripId ?? null,
     deviceId: trip.deviceId ?? null,
     status: trip.status,
     timestamps: clone(trip.timestamps ?? {}),
     mountingMode: trip.mountingMode ?? null,
+    // Stopped-phone calibration from the start of the Trip (null for Trips
+    // stored before calibration was kept).
+    calibration: trip.calibration ? clone(trip.calibration) : null,
+    // Schema "2" keeps full GPS samples but no Trip-length motion stream.
     streams: {
-      motion: cloneArray(trip.streams?.motion),
       gps: cloneArray(trip.streams?.gps),
     },
-    comfortEvents: cloneArray(comfortReport.comfortEvents),
+    motionSummary: clone(trip.motionSummary ?? createMotionSummary()),
+    // Stored Comfort Events, including their Event Motion Detail.
+    comfortEvents: cloneArray(trip.comfortEvents).map((event, index) => ({
+      ...event,
+      eventId: comfortReport.comfortEvents[index]?.eventId ?? event.eventId,
+    })),
     confidenceMarkers: cloneArray(trip.confidenceMarkers),
     comfortReport: clone(comfortReport),
     tripReview: trip.tripReview ? clone(trip.tripReview) : null,
