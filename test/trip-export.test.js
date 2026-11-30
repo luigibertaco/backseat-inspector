@@ -78,7 +78,10 @@ test("Trip dataset export JSON preserves stored schema 2 Trip data and derived C
   assert.equal(exported.schemaVersion, "2");
   assert.equal(exported.algorithmVersion, "comfort-v1");
   assert.equal(exported.tripId, "trip-export");
-  assert.equal(exported.deviceId, "device-local");
+  assert.equal("deviceId" in exported, false);
+  assert.equal(firstJson.includes("deviceId"), false);
+  assert.equal(firstJson.includes("device-local"), false);
+  assert.equal(trip.deviceId, "device-local");
   assert.equal(exported.mountingMode, "fixed-mount");
   assert.deepEqual(exported.timestamps, trip.timestamps);
   assert.deepEqual(exported.calibration, trip.calibration);
@@ -104,4 +107,24 @@ test("Trip dataset export has null calibration for a Trip stored without one", (
   });
 
   assert.equal(JSON.parse(createTripDatasetExportJson(trip)).calibration, null);
+});
+
+test("Trip dataset export never leaks deviceId through nested copies", () => {
+  const trip = compactTripFromMotionFixture({
+    schemaVersion: "2",
+    tripId: "trip-nested-device",
+    deviceId: "device-secret",
+    status: "finished",
+    timestamps: { startedAt: "2026-05-19T10:00:00.000Z", finishedAt: "2026-05-19T10:00:01.000Z" },
+    streams: { motion: [], gps: [] },
+    tripReview: { notes: "copied", sourceTrip: { tripId: "trip-nested-device", deviceId: "device-secret" } },
+  });
+
+  const json = createTripDatasetExportJson(trip);
+
+  assert.equal(json.includes("deviceId"), false);
+  assert.equal(json.includes("device-secret"), false);
+  assert.equal(JSON.parse(json).tripReview.sourceTrip.tripId, "trip-nested-device");
+  assert.equal(trip.deviceId, "device-secret");
+  assert.equal(trip.tripReview.sourceTrip.deviceId, "device-secret");
 });

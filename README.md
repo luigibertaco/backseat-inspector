@@ -61,7 +61,7 @@ The Comfort Report should separate Passenger Comfort from Driver Control. For ex
 - Comfort Event list with human-friendly explanations and technical metrics.
 - Event Labels: correct, false positive, too mild, too severe.
 - Trip Review with whole-trip perception, missed events, and notes.
-- Deterministic JSON export including full GPS samples, captured motion summaries, Comfort Events with Event Motion Detail, analysis, Trip Review data, schema version, and algorithm version.
+- Deterministic JSON export including full GPS samples, captured motion summaries, Comfort Events with Event Motion Detail, analysis, Trip Review data, schema version, and algorithm version. The local device ID is never exported.
 
 ## Out Of Scope For The MVP
 
@@ -94,6 +94,8 @@ Suggested modules:
 ## Data And Privacy
 
 The MVP intentionally records full GPS coordinates because early development depends on high-quality Trip fixtures. That makes exported files sensitive: they can reveal precise movement history, home and work locations, and driving habits.
+
+Exports omit the persistent local device ID that stored Trips carry, so separately shared exports are not linked to one phone by an identifier ([ADR 0005](docs/adr/0005-exclude-device-id-from-trip-exports.md)).
 
 Before sharing any exported data, review it carefully. Future public sample fixtures should be anonymized, synthetic, coarse, or explicitly consented to.
 
