@@ -2,6 +2,7 @@ import { createAppShell, renderAppShell } from "./app-shell.js";
 import { createComfortReport } from "./comfort-report.js";
 import { createComfortSignal } from "./comfort-signal.js";
 import { createBrowserPermissionFlow } from "./permissions.js";
+import { createEpochClock, normalizeGpsPosition, normalizeMotionEvent } from "./sensor-normalization.js";
 import { createTripDatasetExportJson } from "./trip-export.js";
 import {
   createLocalStorageTripStore,
@@ -18,6 +19,7 @@ const shell = createAppShell();
 const permissionFlow = createBrowserPermissionFlow(globalThis);
 const tripStore = createLocalStorageTripStore(globalThis.localStorage);
 const deviceId = getOrCreateLocalDeviceId(globalThis.localStorage);
+const epochClock = createEpochClock();
 let recorder = null;
 let activeTrip = null;
 let tripRecovery = await recoverInterruptedTrip({ store: tripStore });
@@ -234,7 +236,7 @@ function updateActiveTrip() {
 function createBrowserTripCapture(browser, tripRecorder, onSample, signal = null) {
   let gpsWatchId = null;
   const motionHandler = (event) => {
-    const sample = normalizeMotionEvent(event);
+    const sample = normalizeMotionEvent(event, epochClock);
     signal?.observeMotionSample(sample);
     void tripRecorder.recordMotionSample(sample).then(onSample);
   };
@@ -262,7 +264,7 @@ function createBrowserTripCapture(browser, tripRecorder, onSample, signal = null
 function startComfortSignalDecay() {
   stopComfortSignalDecay();
   comfortSignalTimer = globalThis.setInterval?.(() => {
-    comfortSignal?.tick(globalThis.performance?.now?.() ?? Date.now());
+    comfortSignal?.tick(epochClock.now());
     render();
   }, 250);
 }
@@ -272,50 +274,4 @@ function stopComfortSignalDecay() {
     globalThis.clearInterval?.(comfortSignalTimer);
     comfortSignalTimer = null;
   }
-}
-
-function normalizeMotionEvent(event) {
-  return {
-    timestamp: event.timeStamp,
-    acceleration: normalizeVector(event.acceleration),
-    accelerationIncludingGravity: normalizeVector(event.accelerationIncludingGravity),
-    rotationRate: normalizeRotation(event.rotationRate),
-    intervalMs: event.interval ?? null,
-  };
-}
-
-function normalizeGpsPosition(position) {
-  return {
-    timestamp: position.timestamp,
-    latitude: position.coords.latitude,
-    longitude: position.coords.longitude,
-    altitude: position.coords.altitude,
-    speedMetersPerSecond: position.coords.speed,
-    headingDegrees: position.coords.heading,
-    accuracyMeters: position.coords.accuracy,
-  };
-}
-
-function normalizeVector(vector) {
-  if (!vector) {
-    return null;
-  }
-
-  return {
-    x: vector.x ?? null,
-    y: vector.y ?? null,
-    z: vector.z ?? null,
-  };
-}
-
-function normalizeRotation(rotationRate) {
-  if (!rotationRate) {
-    return null;
-  }
-
-  return {
-    alpha: rotationRate.alpha ?? null,
-    beta: rotationRate.beta ?? null,
-    gamma: rotationRate.gamma ?? null,
-  };
 }
