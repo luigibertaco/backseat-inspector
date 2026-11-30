@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
 import { createAppShell, formatActionError, renderAppShell } from "../src/app-shell.js";
+import { compactTripFromMotionFixture } from "./support/compact-trip.js";
 
 test("app shell starts in the Start state with paths for Trip and Comfort Report", () => {
   const shell = createAppShell();
@@ -85,14 +86,16 @@ test("start screen offers interrupted Trip recovery actions", () => {
   assert.match(html, /data-trip-recovery="continue"/);
 });
 
-test("recording screen stays minimal with wake lock status and finish action", () => {
+test("recording screen stays minimal with captured-summary status, wake lock status, and finish action", () => {
   const html = renderAppShell(createAppShell("recording"), null, {
     activeTrip: {
+      schemaVersion: "2",
       status: "recording",
       streams: {
-        motion: [{ timestamp: 0 }],
         gps: [{ timestamp: 1000 }, { timestamp: 2000 }],
       },
+      motionSummary: { observedCount: 4321, retainedEventSampleCount: 0 },
+      comfortEvents: [],
     },
     wakeLock: {
       state: "active",
@@ -101,8 +104,11 @@ test("recording screen stays minimal with wake lock status and finish action", (
   });
 
   assert.match(html, /Trip recording status/);
-  assert.match(html, /Motion Samples/);
-  assert.match(html, /GPS Samples/);
+  assert.match(html, /<dt>Motion Samples Observed<\/dt>\s*<dd>4321<\/dd>/);
+  assert.match(html, /<dt>Event Samples Kept<\/dt>\s*<dd>0<\/dd>/);
+  assert.match(html, /<dt>Comfort Events<\/dt>\s*<dd>0<\/dd>/);
+  assert.match(html, /<dt>GPS Samples<\/dt>\s*<dd>2<\/dd>/);
+  assert.doesNotMatch(html, /<dt>Motion Samples<\/dt>/);
   assert.match(html, /Wake Lock/);
   assert.match(html, /Active/);
   assert.match(html, /Finish Trip/);
@@ -111,7 +117,7 @@ test("recording screen stays minimal with wake lock status and finish action", (
 
 test("Comfort Report screen shows GPS aggregates for a finished Trip without unsupported claims", () => {
   const html = renderAppShell(createAppShell("comfort-report"), null, {
-    activeTrip: {
+    activeTrip: compactTripFromMotionFixture({
       tripId: "trip-gps",
       status: "finished",
       timestamps: {
@@ -144,7 +150,7 @@ test("Comfort Report screen shows GPS aggregates for a finished Trip without uns
           },
         ],
       },
-    },
+    }),
   });
 
   assert.match(html, /Comfort Report/);
@@ -165,7 +171,7 @@ test("Comfort Report screen shows GPS aggregates for a finished Trip without uns
 
 test("Comfort Report screen renders detected Comfort Events with intensity details", () => {
   const html = renderAppShell(createAppShell("comfort-report"), null, {
-    activeTrip: {
+    activeTrip: compactTripFromMotionFixture({
       tripId: "trip-events",
       status: "finished",
       timestamps: {
@@ -181,7 +187,7 @@ test("Comfort Report screen renders detected Comfort Events with intensity detai
         ],
         gps: [],
       },
-    },
+    }),
   });
 
   assert.match(html, /Comfort Events/);
@@ -196,7 +202,7 @@ test("Comfort Report screen renders detected Comfort Events with intensity detai
 
 test("Comfort Report screen renders vertical Driver Control and speed response details", () => {
   const html = renderAppShell(createAppShell("comfort-report"), null, {
-    activeTrip: {
+    activeTrip: compactTripFromMotionFixture({
       tripId: "trip-rough-road",
       status: "finished",
       timestamps: {
@@ -229,7 +235,7 @@ test("Comfort Report screen renders vertical Driver Control and speed response d
           },
         ],
       },
-    },
+    }),
   });
 
   assert.match(html, /Rough-road segment/);
@@ -246,7 +252,7 @@ test("Comfort Report screen renders vertical Driver Control and speed response d
 
 test("Comfort Report screen separates Raw View, Trusted View, Passenger Comfort, and Driver Control", () => {
   const html = renderAppShell(createAppShell("comfort-report"), null, {
-    activeTrip: {
+    activeTrip: compactTripFromMotionFixture({
       tripId: "trip-index",
       status: "finished",
       timestamps: {
@@ -289,10 +295,15 @@ test("Comfort Report screen separates Raw View, Trusted View, Passenger Comfort,
           },
         ],
       },
-    },
+    }),
   });
 
   assert.match(html, /Raw View/);
+  assert.match(html, /captured Trip summaries and every detected Comfort Event before confidence weighting/);
+  assert.match(html, /Motion readings outside Comfort Events are counted but not kept/);
+  assert.match(html, /<dt>Motion Samples Observed<\/dt>\s*<dd>9<\/dd>/);
+  assert.match(html, /<dt>Event Samples Kept<\/dt>\s*<dd>0<\/dd>/);
+  assert.doesNotMatch(html, /raw Trip data|raw motion stream/i);
   assert.match(html, /Trusted View/);
   assert.match(html, /Experimental Comfort Index/);
   assert.match(html, /64/);
@@ -309,7 +320,7 @@ test("Comfort Report screen separates Raw View, Trusted View, Passenger Comfort,
 
 test("Comfort Report screen offers JSON export with a sensitive route-data warning", () => {
   const html = renderAppShell(createAppShell("comfort-report"), null, {
-    activeTrip: {
+    activeTrip: compactTripFromMotionFixture({
       tripId: "trip-export",
       status: "finished",
       timestamps: {
@@ -328,7 +339,7 @@ test("Comfort Report screen offers JSON export with a sensitive route-data warni
           },
         ],
       },
-    },
+    }),
   });
 
   assert.match(html, /Export Trip JSON/);
@@ -358,7 +369,7 @@ test("Comfort Report screen renders Trip Review controls for Event Labels and wh
 
 test("Comfort Report screen renders a saved Trip Review summary", () => {
   const html = renderAppShell(createAppShell("comfort-report"), null, {
-    activeTrip: {
+    activeTrip: compactTripFromMotionFixture({
       ...tripForReview(),
       tripReview: {
         tripId: "trip-review-ui",
@@ -380,7 +391,7 @@ test("Comfort Report screen renders a saved Trip Review summary", () => {
           notes: "Try the same route again.",
         },
       },
-    },
+    }),
   });
 
   assert.match(html, /Saved Trip Review/);
@@ -492,11 +503,13 @@ function decodeHtmlText(text) {
 test("recording screen uses Comfort Signal as ambient color without live scoring language", () => {
   const html = renderAppShell(createAppShell("recording"), null, {
     activeTrip: {
+      schemaVersion: "2",
       status: "recording",
       streams: {
-        motion: [],
         gps: [],
       },
+      motionSummary: { observedCount: 0, retainedEventSampleCount: 0 },
+      comfortEvents: [],
     },
     comfortSignal: {
       tone: "strong",
@@ -539,7 +552,7 @@ test("project exposes local development and test commands", async () => {
 });
 
 function tripForReview() {
-  return {
+  return compactTripFromMotionFixture({
     tripId: "trip-review-ui",
     status: "finished",
     timestamps: {
@@ -555,7 +568,7 @@ function tripForReview() {
       ],
       gps: [],
     },
-  };
+  });
 }
 
 test("app shell renders action errors and storage notices escaped with a dismiss control", () => {

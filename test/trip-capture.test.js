@@ -20,7 +20,7 @@ test("Trip capture watches GPS with high accuracy, no cached fixes and a timeout
   });
 });
 
-test("Trip capture records motion and GPS samples on the active Trip", async () => {
+test("Trip capture summarizes motion readings and records GPS samples on the active Trip", async () => {
   const { browser, recorder, changes } = await startCapture();
 
   browser.emitMotion({ timeStamp: 10, acceleration: { x: 0.1, y: 0.2, z: 0.3 } });
@@ -31,8 +31,9 @@ test("Trip capture records motion and GPS samples on the active Trip", async () 
   await settle();
 
   const trip = recorder.snapshot();
-  assert.equal(trip.streams.motion.length, 1);
-  assert.equal(trip.streams.motion[0].timestamp, 1_700_000_000_010);
+  assert.equal(trip.streams.motion, undefined);
+  assert.equal(trip.motionSummary.observedCount, 1);
+  assert.equal(trip.motionSummary.lastTimestamp, 1_700_000_000_010);
   assert.equal(trip.streams.gps[0].speedMetersPerSecond, 12);
   assert.equal(changes.length, 2);
 });

@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 
 import {
   CORRUPT_TRIP_NOTICE,
+  STALE_SCHEMA_TRIP_NOTICE,
   STORAGE_UNAVAILABLE_NOTICE,
+  TRIP_SCHEMA_VERSION,
   createLocalStorageTripStore,
   createResilientStorage,
   createMemoryTripStore,
@@ -11,8 +13,9 @@ import {
   getOrCreateLocalDeviceId,
   recoverInterruptedTrip,
 } from "../src/trip-recorder.js";
+import { createMotionSummary } from "../src/motion-summary.js";
 
-test("Trip recorder stores local identifiers and separate timestamped motion and GPS streams", async () => {
+test("Trip recorder stores schema 2 Trips with full GPS samples and a motion summary instead of motion readings", async () => {
   const store = createMemoryTripStore();
   const recorder = createTripRecorder({
     store,
@@ -25,7 +28,8 @@ test("Trip recorder stores local identifiers and separate timestamped motion and
 
   recorder.recordMotionSample({
     timestamp: 100,
-    acceleration: { x: 0.1, y: 0.2, z: -0.1 },
+    acceleration: { x: 0.1, y: -0.2, z: -0.1 },
+    rotationRate: { alpha: 1, beta: 0, gamma: 0 },
   });
   recorder.recordGpsSample({
     timestamp: 250,
@@ -40,18 +44,25 @@ test("Trip recorder stores local identifiers and separate timestamped motion and
   const persisted = await store.loadActiveTrip();
 
   assert.equal(trip.tripId, "trip-123");
-  assert.equal(persisted.schemaVersion, "1");
+  assert.equal(trip.schemaVersion, TRIP_SCHEMA_VERSION);
+  assert.equal(persisted.schemaVersion, "2");
   assert.equal(persisted.tripId, "trip-123");
   assert.equal(persisted.deviceId, "device-local");
   assert.equal(persisted.mountingMode, "fixed-mount");
   assert.equal(persisted.status, "recording");
   assert.equal(persisted.timestamps.startedAt, "2026-05-19T10:00:00.000Z");
-  assert.deepEqual(persisted.streams.motion, [
-    {
-      timestamp: 100,
-      acceleration: { x: 0.1, y: 0.2, z: -0.1 },
-    },
-  ]);
+  assert.deepEqual(Object.keys(persisted.streams), ["gps"]);
+  assert.deepEqual(persisted.comfortEvents, []);
+  assert.deepEqual(persisted.motionSummary, {
+    observedCount: 1,
+    firstTimestamp: 100,
+    lastTimestamp: 100,
+    retainedEventSampleCount: 0,
+    peakAbsAcceleration: { x: 0.1, y: 0.2, z: 0.1 },
+    accelerationSampleCount: 1,
+    rotationRateSampleCount: 1,
+    maxGapMs: null,
+  });
   assert.deepEqual(persisted.streams.gps, [
     {
       timestamp: 250,
@@ -63,7 +74,64 @@ test("Trip recorder stores local identifiers and separate timestamped motion and
   ]);
 });
 
-test("Trip recorder persists samples in local batches without merging motion and GPS frequencies", async () => {
+test("motion summaries track observed counts, time span, gaps, and axis peaks", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-summary", deviceId: "d" });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recorder.recordMotionSample({ timestamp: 1000, acceleration: { x: 0.5, y: -1.5, z: 0.2 } });
+  await recorder.recordMotionSample({ timestamp: 1020, acceleration: { x: -0.9, y: 0.3, z: null } });
+  await recorder.recordMotionSample({ timestamp: 1150, acceleration: null, rotationRate: null });
+
+  const { motionSummary } = recorder.snapshot();
+
+  assert.equal(motionSummary.observedCount, 3);
+  assert.equal(motionSummary.firstTimestamp, 1000);
+  assert.equal(motionSummary.lastTimestamp, 1150);
+  assert.equal(motionSummary.maxGapMs, 130);
+  assert.equal(motionSummary.accelerationSampleCount, 2);
+  assert.equal(motionSummary.rotationRateSampleCount, 0);
+  assert.deepEqual(motionSummary.peakAbsAcceleration, { x: 0.9, y: 1.5, z: 0.2 });
+  assert.equal(motionSummary.retainedEventSampleCount, 0);
+});
+
+test("a long no-event Trip stays compact while motion is observed", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-long", deviceId: "d" });
+  const sampleCount = 60 * 60 * 30; // 30 minutes at 60 Hz
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  const emptyTripLength = JSON.stringify(recorder.snapshot()).length;
+
+  for (let index = 0; index < sampleCount; index += 1) {
+    await recorder.recordMotionSample({
+      timestamp: 1_700_000_000_000 + index * 16,
+      acceleration: { x: 0.05, y: -0.1, z: 0.08 },
+      accelerationIncludingGravity: { x: 0.05, y: -0.1, z: 9.81 },
+      rotationRate: { alpha: 0.2, beta: 0.1, gamma: 0 },
+      intervalMs: 16,
+    });
+  }
+
+  await recorder.flush();
+  const persisted = await store.loadActiveTrip();
+  const persistedLength = JSON.stringify(persisted).length;
+
+  assert.equal(persisted.motionSummary.observedCount, sampleCount);
+  assert.deepEqual(persisted.comfortEvents, []);
+  assert.equal(persisted.motionSummary.retainedEventSampleCount, 0);
+  assert.equal(persisted.streams.motion, undefined);
+  assert.ok(persistedLength < 2 * 1024 * 1024);
+  // Size does not grow with the number of motion readings observed.
+  assert.ok(persistedLength < emptyTripLength + 200, `persisted ${persistedLength} bytes`);
+
+  const finished = await recorder.finishTrip();
+
+  assert.equal(finished.motionSummary.observedCount, sampleCount);
+  assert.ok(JSON.stringify(finished).length < emptyTripLength + 300);
+});
+
+test("Trip recorder persists in local batches and keeps every GPS sample", async () => {
   const store = createMemoryTripStore();
   const recorder = createTripRecorder({
     store,
@@ -91,17 +159,14 @@ test("Trip recorder persists samples in local batches without merging motion and
 
   assert.equal(store.writes.length, 2);
   assert.equal(recorder.pendingSamples, 0);
-  assert.deepEqual(
-    persisted.streams.motion.map((sample) => sample.timestamp),
-    [0, 20],
-  );
+  assert.equal(persisted.motionSummary.observedCount, 2);
   assert.deepEqual(
     persisted.streams.gps.map((sample) => sample.timestamp),
     [1000],
   );
 });
 
-test("finishing a Trip flushes pending samples and clears interrupted recovery", async () => {
+test("finishing a Trip keeps full GPS samples and the motion summary, and clears interrupted recovery", async () => {
   const store = createMemoryTripStore();
   const recorder = createTripRecorder({
     store,
@@ -110,6 +175,15 @@ test("finishing a Trip flushes pending samples and clears interrupted recovery",
     deviceId: "device-local",
     batchSize: 10,
   });
+  const gpsSamples = Array.from({ length: 5 }, (_, index) => ({
+    timestamp: 1000 * index,
+    latitude: -34.9285 + index * 0.0001,
+    longitude: 138.6007,
+    altitudeMeters: null,
+    speedMetersPerSecond: 10 + index,
+    headingDegrees: 90,
+    accuracyMeters: 6,
+  }));
 
   await recorder.startTrip({ mountingMode: "fixed-mount" });
   await recorder.recordMotionSample({
@@ -117,23 +191,25 @@ test("finishing a Trip flushes pending samples and clears interrupted recovery",
     acceleration: { x: -0.2, y: 0, z: 0.1 },
   });
 
+  for (const sample of gpsSamples) {
+    await recorder.recordGpsSample(sample);
+  }
+
   const finished = await recorder.finishTrip();
+  const stored = await store.loadTrip("trip-finished");
 
   assert.equal(finished.status, "finished");
+  assert.equal(finished.schemaVersion, "2");
   assert.equal(finished.timestamps.finishedAt, "2026-05-19T10:12:00.000Z");
   assert.equal(recorder.pendingSamples, 0);
   assert.equal(await store.loadActiveTrip(), null);
-  assert.deepEqual((await store.loadTrip("trip-finished")).streams.motion, [
-    {
-      timestamp: 120,
-      acceleration: { x: -0.2, y: 0, z: 0.1 },
-    },
-  ]);
+  assert.deepEqual(stored.streams, { gps: gpsSamples });
+  assert.equal(stored.motionSummary.observedCount, 1);
 });
 
 test("interrupted Trip recovery can continue, finish with existing data, or discard", async () => {
   const interruptedTrip = {
-    schemaVersion: "1",
+    schemaVersion: "2",
     tripId: "trip-interrupted",
     deviceId: "device-local",
     mountingMode: "fixed-mount",
@@ -143,9 +219,10 @@ test("interrupted Trip recovery can continue, finish with existing data, or disc
       finishedAt: null,
     },
     streams: {
-      motion: [{ timestamp: 0, acceleration: { x: 0, y: 0, z: 0 } }],
       gps: [],
     },
+    motionSummary: { ...createMotionSummary(), observedCount: 40, firstTimestamp: 0, lastTimestamp: 640 },
+    comfortEvents: [],
     confidenceMarkers: [],
   };
   const store = createMemoryTripStore(interruptedTrip);
@@ -159,6 +236,7 @@ test("interrupted Trip recovery can continue, finish with existing data, or disc
   assert.deepEqual(recovery.actions, ["continue", "finish", "discard"]);
 
   const continued = await recovery.continueTrip({ batchSize: 5 });
+  await continued.recordMotionSample({ timestamp: 700, acceleration: { x: 0, y: 0, z: 0 } });
   await continued.recordGpsSample({
     timestamp: 1000,
     latitude: -34.9285,
@@ -169,6 +247,8 @@ test("interrupted Trip recovery can continue, finish with existing data, or disc
 
   assert.equal((await store.loadActiveTrip()).tripId, "trip-interrupted");
   assert.equal((await store.loadActiveTrip()).streams.gps.length, 1);
+  assert.equal((await store.loadActiveTrip()).motionSummary.observedCount, 41);
+  assert.equal((await store.loadActiveTrip()).motionSummary.lastTimestamp, 700);
 
   const finishRecovery = await recoverInterruptedTrip({
     store,
@@ -189,11 +269,94 @@ test("interrupted Trip recovery can continue, finish with existing data, or disc
   assert.equal(await discardStore.loadTrip("trip-interrupted"), null);
 });
 
+test("startup schema cleanup discards schema 1 Trips visibly and keeps the device id", async () => {
+  const storage = createFakeStorage();
+  const deviceId = getOrCreateLocalDeviceId(storage, () => "device-stable");
+  const schema1Active = {
+    schemaVersion: "1",
+    tripId: "trip-old-active",
+    status: "recording",
+    timestamps: { startedAt: "2026-05-19T09:00:00.000Z", finishedAt: null },
+    streams: { motion: [{ timestamp: 0, acceleration: { x: 0, y: 0, z: 0 } }], gps: [] },
+    confidenceMarkers: [],
+  };
+
+  storage.setItem("backseat-inspector.trip.active", JSON.stringify(schema1Active));
+  storage.setItem(
+    "backseat-inspector.trip.finished.trip-old-finished",
+    JSON.stringify({ ...schema1Active, tripId: "trip-old-finished", status: "finished" }),
+  );
+  storage.setItem(
+    "backseat-inspector.trip.finished.trip-new",
+    JSON.stringify({ schemaVersion: "2", tripId: "trip-new", status: "finished" }),
+  );
+  storage.setItem("unrelated.key", "keep me");
+
+  const store = createLocalStorageTripStore(storage);
+  const recovery = await recoverInterruptedTrip({ store });
+
+  assert.equal(recovery.hasInterruptedTrip, false);
+  assert.deepEqual(recovery.notices, [STALE_SCHEMA_TRIP_NOTICE]);
+  assert.equal(storage.getItem("backseat-inspector.trip.active"), null);
+  assert.equal(storage.getItem("backseat-inspector.trip.finished.trip-old-finished"), null);
+  assert.equal((await store.loadTrip("trip-new")).schemaVersion, "2");
+  assert.equal(storage.getItem("unrelated.key"), "keep me");
+  assert.equal(storage.getItem("backseat-inspector.device-id"), "device-stable");
+  assert.equal(getOrCreateLocalDeviceId(storage, () => "device-new"), deviceId);
+
+  const nextRecovery = await recoverInterruptedTrip({ store: createLocalStorageTripStore(storage) });
+
+  assert.deepEqual(nextRecovery.notices, []);
+});
+
+test("schema cleanup removes old finished Trips silently and keeps a schema 2 interrupted Trip", async () => {
+  const storage = createFakeStorage();
+  const schema2Active = {
+    schemaVersion: "2",
+    tripId: "trip-current",
+    status: "recording",
+    timestamps: { startedAt: "2026-05-19T10:00:00.000Z", finishedAt: null },
+    streams: { gps: [] },
+    motionSummary: createMotionSummary(),
+    comfortEvents: [],
+    confidenceMarkers: [],
+  };
+
+  storage.setItem("backseat-inspector.trip.active", JSON.stringify(schema2Active));
+  storage.setItem(
+    "backseat-inspector.trip.finished.trip-old",
+    JSON.stringify({ schemaVersion: "1", tripId: "trip-old", status: "finished" }),
+  );
+
+  const recovery = await recoverInterruptedTrip({ store: createLocalStorageTripStore(storage) });
+
+  assert.equal(recovery.hasInterruptedTrip, true);
+  assert.equal(recovery.trip.tripId, "trip-current");
+  assert.deepEqual(recovery.notices, []);
+  assert.equal(storage.getItem("backseat-inspector.trip.finished.trip-old"), null);
+});
+
+test("recovery never resumes an older-schema Trip, even from a store without startup cleanup", async () => {
+  const store = createMemoryTripStore({
+    schemaVersion: "1",
+    tripId: "trip-old",
+    status: "recording",
+    timestamps: { startedAt: "2026-05-19T09:00:00.000Z", finishedAt: null },
+    streams: { motion: [], gps: [] },
+  });
+
+  const recovery = await recoverInterruptedTrip({ store });
+
+  assert.equal(recovery.hasInterruptedTrip, false);
+  assert.deepEqual(recovery.notices, [STALE_SCHEMA_TRIP_NOTICE]);
+  assert.equal(await store.loadActiveTrip(), null);
+});
+
 test("local Trip store survives reloads and keeps a stable local device id", async () => {
   const storage = createFakeStorage();
   const store = createLocalStorageTripStore(storage);
   const activeTrip = {
-    schemaVersion: "1",
+    schemaVersion: "2",
     tripId: "trip-local",
     deviceId: "device-local",
     mountingMode: "fixed-mount",
@@ -203,9 +366,10 @@ test("local Trip store survives reloads and keeps a stable local device id", asy
       finishedAt: null,
     },
     streams: {
-      motion: [{ timestamp: 0, acceleration: { x: 0, y: 0, z: 0 } }],
       gps: [],
     },
+    motionSummary: createMotionSummary(),
+    comfortEvents: [],
     confidenceMarkers: [],
   };
 
@@ -267,10 +431,11 @@ test("throwing storage falls back to memory with an ephemeral device id and a no
   const storage = createResilientStorage(() => throwingStorage);
   const store = createLocalStorageTripStore(storage);
   const trip = {
+    schemaVersion: "2",
     tripId: "trip-memory",
     status: "recording",
     timestamps: { startedAt: "2026-05-19T10:00:00.000Z", finishedAt: null },
-    streams: { motion: [], gps: [] },
+    streams: { gps: [] },
     confidenceMarkers: [],
   };
 
@@ -342,6 +507,12 @@ function createFakeStorage() {
   const values = new Map();
 
   return {
+    get length() {
+      return values.size;
+    },
+    key(index) {
+      return [...values.keys()][index] ?? null;
+    },
     getItem(key) {
       return values.get(key) ?? null;
     },

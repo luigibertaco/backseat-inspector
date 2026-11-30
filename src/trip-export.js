@@ -1,4 +1,6 @@
 import { createComfortReport } from "./comfort-report.js";
+import { createMotionSummary } from "./motion-summary.js";
+import { TRIP_SCHEMA_VERSION } from "./trip-recorder.js";
 
 const DEFAULT_ALGORITHM_VERSION = "comfort-v1";
 
@@ -10,17 +12,18 @@ export function createTripDatasetExport(trip, { algorithmVersion = DEFAULT_ALGOR
   const comfortReport = createComfortReport(trip);
 
   return {
-    schemaVersion: trip.schemaVersion ?? "1",
+    schemaVersion: trip.schemaVersion ?? TRIP_SCHEMA_VERSION,
     algorithmVersion,
     tripId: trip.tripId ?? null,
     deviceId: trip.deviceId ?? null,
     status: trip.status,
     timestamps: clone(trip.timestamps ?? {}),
     mountingMode: trip.mountingMode ?? null,
+    // Schema "2" keeps full GPS samples but no Trip-length motion stream.
     streams: {
-      motion: cloneArray(trip.streams?.motion),
       gps: cloneArray(trip.streams?.gps),
     },
+    motionSummary: clone(trip.motionSummary ?? createMotionSummary()),
     comfortEvents: cloneArray(comfortReport.comfortEvents),
     confidenceMarkers: cloneArray(trip.confidenceMarkers),
     comfortReport: clone(comfortReport),

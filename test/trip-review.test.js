@@ -10,6 +10,7 @@ import {
   createTripReview,
   createTripReviewFromFormData,
 } from "../src/trip-review.js";
+import { compactTripFromMotionFixture } from "./support/compact-trip.js";
 
 test("Trip Review stores Event Labels and optional notes for detected Comfort Events", () => {
   const report = createComfortReport(finishedTripWithEvents());
@@ -133,7 +134,7 @@ test("Trip Review persistence rejects reviews for another Trip", async () => {
 });
 
 function finishedTripWithEvents() {
-  return {
+  return compactTripFromMotionFixture({
     tripId: "trip-review",
     status: "finished",
     timestamps: {
@@ -170,5 +171,5 @@ function finishedTripWithEvents() {
       ],
     },
     confidenceMarkers: [],
-  };
+  });
 }

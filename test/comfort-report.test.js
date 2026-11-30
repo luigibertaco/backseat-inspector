@@ -2,9 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createComfortReport } from "../src/comfort-report.js";
+import { compactTripFromMotionFixture } from "./support/compact-trip.js";
 
 test("Comfort Report calculates GPS aggregates from a finished Trip", () => {
-  const report = createComfortReport({
+  const report = createComfortReport(compactTripFromMotionFixture({
     tripId: "trip-gps",
     status: "finished",
     timestamps: {
@@ -37,7 +38,7 @@ test("Comfort Report calculates GPS aggregates from a finished Trip", () => {
         },
       ],
     },
-  });
+  }));
 
   assert.equal(report.tripId, "trip-gps");
   assert.equal(report.durationSeconds, 120);
@@ -51,7 +52,7 @@ test("Comfort Report calculates GPS aggregates from a finished Trip", () => {
 });
 
 test("Comfort Report includes detected Comfort Events with explanations and intensity metrics", () => {
-  const report = createComfortReport({
+  const report = createComfortReport(compactTripFromMotionFixture({
     tripId: "trip-events",
     status: "finished",
     timestamps: {
@@ -66,7 +67,7 @@ test("Comfort Report includes detected Comfort Events with explanations and inte
       ],
       gps: [],
     },
-  });
+  }));
 
   assert.equal(report.comfortEvents.length, 1);
   assert.equal(report.comfortEvents[0].type, "hard-braking");
@@ -77,7 +78,7 @@ test("Comfort Report includes detected Comfort Events with explanations and inte
 });
 
 test("Comfort Report includes vertical event speed context and Driver Control interpretation", () => {
-  const report = createComfortReport({
+  const report = createComfortReport(compactTripFromMotionFixture({
     tripId: "trip-rough-road",
     status: "finished",
     timestamps: {
@@ -110,7 +111,7 @@ test("Comfort Report includes vertical event speed context and Driver Control in
         },
       ],
     },
-  });
+  }));
 
   assert.equal(report.comfortEvents.length, 1);
   assert.equal(report.comfortEvents[0].type, "rough-road-segment");
@@ -196,7 +197,7 @@ test("Comfort Report separates Passenger Comfort from Driver Control", () => {
 });
 
 function tripWithEventsAndConfidenceMarkers() {
-  return {
+  return compactTripFromMotionFixture({
     tripId: "trip-index",
     status: "finished",
     timestamps: {
@@ -239,5 +240,70 @@ function tripWithEventsAndConfidenceMarkers() {
         },
       ],
     },
-  };
+  });
 }
+
+test("Comfort Report uses stored Comfort Events and captured summaries without re-running detection", () => {
+  const report = createComfortReport({
+    schemaVersion: "2",
+    tripId: "trip-stored",
+    status: "finished",
+    timestamps: {
+      startedAt: "2026-05-19T10:00:00.000Z",
+      finishedAt: "2026-05-19T10:30:00.000Z",
+    },
+    streams: {
+      // A stray motion array is ignored: stored Comfort Events are the source of truth.
+      motion: [
+        { timestamp: 0, acceleration: { x: 0, y: 0, z: 0 } },
+        { timestamp: 500, acceleration: { x: 0, y: -3.2, z: 0 } },
+        { timestamp: 1000, acceleration: { x: 0, y: 0, z: 0 } },
+      ],
+      gps: [{ timestamp: 0, latitude: 0, longitude: 0, accuracyMeters: 5 }],
+    },
+    motionSummary: { observedCount: 108000, retainedEventSampleCount: 12 },
+    comfortEvents: [
+      {
+        eventId: "comfort-event-7",
+        type: "uncomfortable-turn",
+        startedAtMs: 4000,
+        endedAtMs: 4500,
+        explanation: "A turn produced sustained lateral acceleration.",
+        metrics: { axis: "lateral", peakAbsMetersPerSecondSquared: 2.6, sampleCount: 3 },
+      },
+    ],
+  });
+
+  assert.deepEqual(
+    report.comfortEvents.map((event) => [event.eventId, event.type]),
+    [["comfort-event-7", "uncomfortable-turn"]],
+  );
+  assert.deepEqual(report.rawView.capturedData, {
+    motionSamplesObserved: 108000,
+    eventSamplesKept: 12,
+    gpsSampleCount: 1,
+  });
+  assert.equal(report.rawView.passengerComfort.eventCount, 1);
+});
+
+test("Comfort Report for a compact no-event Trip shows captured summaries and no Comfort Events", () => {
+  const report = createComfortReport({
+    schemaVersion: "2",
+    tripId: "trip-quiet",
+    status: "finished",
+    timestamps: {
+      startedAt: "2026-05-19T10:00:00.000Z",
+      finishedAt: "2026-05-19T10:10:00.000Z",
+    },
+    streams: { gps: [] },
+    motionSummary: { observedCount: 36000, retainedEventSampleCount: 0 },
+    comfortEvents: [],
+    confidenceMarkers: [],
+  });
+
+  assert.deepEqual(report.comfortEvents, []);
+  assert.equal(report.rawView.capturedData.motionSamplesObserved, 36000);
+  assert.equal(report.rawView.capturedData.eventSamplesKept, 0);
+  assert.equal(report.rawView.passengerComfort.comfortIndex.score, 100);
+  assert.doesNotMatch(report.rawView.confidenceAdjustment.explanation, /raw/i);
+});

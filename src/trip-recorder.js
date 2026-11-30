@@ -1,4 +1,9 @@
-const DEFAULT_SCHEMA_VERSION = "1";
+import { createMotionSummary, observeMotionSample } from "./motion-summary.js";
+
+// Schema "2" is the compact Trip contract from ADR 0004: full GPS samples,
+// captured motion summaries, stored Comfort Events, and Confidence Markers.
+// Ordinary motion readings are not stored.
+export const TRIP_SCHEMA_VERSION = "2";
 const DEFAULT_BATCH_SIZE = 25;
 const STORAGE_PROBE_KEY = "backseat-inspector.storage-probe";
 
@@ -6,17 +11,19 @@ export const STORAGE_UNAVAILABLE_NOTICE =
   "This browser is not letting Backseat Inspector save data, so Trips are kept in memory only and will not survive a page reload.";
 export const CORRUPT_TRIP_NOTICE =
   "A stored Trip could not be read and was discarded.";
+export const STALE_SCHEMA_TRIP_NOTICE =
+  "An interrupted Trip saved by an older version of Backseat Inspector was discarded because Trips are now stored in a compact format, so it cannot be recovered.";
 
 export function createTripRecorder({
   store,
   now = () => new Date().toISOString(),
   createTripId = () => crypto.randomUUID(),
   deviceId,
-  schemaVersion = DEFAULT_SCHEMA_VERSION,
+  schemaVersion = TRIP_SCHEMA_VERSION,
   batchSize = DEFAULT_BATCH_SIZE,
   initialTrip = null,
 } = {}) {
-  let activeTrip = initialTrip ? clone(initialTrip) : null;
+  let activeTrip = initialTrip ? normalizeCompactTrip(clone(initialTrip)) : null;
   let pendingSamples = 0;
 
   return {
@@ -32,21 +39,24 @@ export function createTripRecorder({
           finishedAt: null,
         },
         streams: {
-          motion: [],
           gps: [],
         },
+        motionSummary: createMotionSummary(),
+        comfortEvents: [],
         confidenceMarkers: [],
       };
       pendingSamples = 0;
       await persistActiveTrip(store, activeTrip);
       return clone(activeTrip);
     },
+    // Motion readings are summarized, not stored. Streaming Comfort Event
+    // detection (and its bounded Event Motion Detail) plugs in here.
     async recordMotionSample(sample) {
       ensureRecording(activeTrip);
-      activeTrip.streams.motion.push(clone(sample));
+      observeMotionSample(activeTrip.motionSummary, sample);
       pendingSamples += 1;
       await flushBatchIfReady();
-      return clone(sample);
+      return clone(activeTrip.motionSummary);
     },
     async recordGpsSample(sample) {
       ensureRecording(activeTrip);
@@ -105,8 +115,21 @@ export function createTripRecorder({
 }
 
 export async function recoverInterruptedTrip({ store, now = () => new Date().toISOString() } = {}) {
-  const interruptedTrip = await store?.loadActiveTrip?.();
+  await store?.discardStaleSchemaTrips?.();
+  let interruptedTrip = await store?.loadActiveTrip?.();
   const notices = store?.consumeNotices?.() ?? [];
+
+  // Stores without startup cleanup still must not resume an older-schema Trip.
+  if (interruptedTrip && interruptedTrip.schemaVersion !== TRIP_SCHEMA_VERSION) {
+    await store.clearActiveTrip?.();
+    await store.deleteTrip?.(interruptedTrip.tripId);
+
+    if (interruptedTrip.status === "recording" && !notices.includes(STALE_SCHEMA_TRIP_NOTICE)) {
+      notices.push(STALE_SCHEMA_TRIP_NOTICE);
+    }
+
+    interruptedTrip = null;
+  }
 
   if (!interruptedTrip || interruptedTrip.status !== "recording") {
     return {
@@ -208,6 +231,9 @@ export function createResilientStorage(resolveStorage = () => globalThis.localSt
     getItem(key) {
       return attempt(() => primary.getItem(key), () => memory.get(key) ?? null);
     },
+    keys() {
+      return attempt(() => listStorageKeys(primary), () => [...memory.keys()]);
+    },
     setItem(key, value) {
       attempt(
         () => primary.setItem(key, value),
@@ -252,8 +278,44 @@ export function createLocalStorageTripStore(storage, keyPrefix = "backseat-inspe
   }
 
   const notices = [];
+  let staleSchemaCleanupDone = false;
 
   return {
+    // Startup cleanup for the schema "2" contract: removes older-schema active
+    // and finished Trips once per page load. Other keys (such as the local
+    // device id) are left alone. Discarding an interrupted Trip queues a notice
+    // so the user can see why recovery is unavailable.
+    async discardStaleSchemaTrips() {
+      if (staleSchemaCleanupDone) {
+        return;
+      }
+
+      staleSchemaCleanupDone = true;
+      const activeKey = activeTripKey(keyPrefix);
+      const activeTrip = parseJsonOrNull(storage.getItem(activeKey));
+
+      if (activeTrip && activeTrip.schemaVersion !== TRIP_SCHEMA_VERSION) {
+        storage.removeItem(activeKey);
+
+        if (activeTrip.status === "recording" && !notices.includes(STALE_SCHEMA_TRIP_NOTICE)) {
+          notices.push(STALE_SCHEMA_TRIP_NOTICE);
+        }
+      }
+
+      const finishedPrefix = tripKey(keyPrefix, "");
+
+      for (const key of storage.keys?.() ?? []) {
+        if (!key?.startsWith(finishedPrefix)) {
+          continue;
+        }
+
+        const trip = parseJsonOrNull(storage.getItem(key));
+
+        if (trip?.schemaVersion !== TRIP_SCHEMA_VERSION) {
+          storage.removeItem(key);
+        }
+      }
+    },
     consumeNotices() {
       return [...storage.consumeNotices(), ...notices.splice(0, notices.length)];
     },
@@ -357,6 +419,41 @@ function activeTripKey(keyPrefix) {
 
 function tripKey(keyPrefix, tripId) {
   return `${keyPrefix}.finished.${tripId}`;
+}
+
+function listStorageKeys(storage) {
+  if (typeof storage?.key !== "function" || !Number.isInteger(storage.length)) {
+    return [];
+  }
+
+  const keys = [];
+
+  for (let index = 0; index < storage.length; index += 1) {
+    keys.push(storage.key(index));
+  }
+
+  return keys;
+}
+
+function parseJsonOrNull(value) {
+  if (!value) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeCompactTrip(trip) {
+  trip.streams = { gps: Array.isArray(trip.streams?.gps) ? trip.streams.gps : [] };
+  trip.motionSummary ??= createMotionSummary();
+  trip.comfortEvents ??= [];
+  trip.confidenceMarkers ??= [];
+  return trip;
 }
 
 function readJson(storage, key, notices) {

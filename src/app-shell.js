@@ -233,6 +233,7 @@ function renderTripRecordingStatus(shell, activeTrip, wakeLock) {
   }
 
   const wakeLockStatus = wakeLock?.label ?? "Unavailable";
+  const motionSummary = activeTrip.motionSummary ?? {};
 
   return `
     <dl class="diagnostics" aria-label="Trip recording status">
@@ -241,12 +242,20 @@ function renderTripRecordingStatus(shell, activeTrip, wakeLock) {
         <dd>${escapeHtml(activeTrip.status)}</dd>
       </div>
       <div class="diagnostic">
-        <dt>Motion Samples</dt>
-        <dd>${escapeHtml(activeTrip.streams.motion.length)}</dd>
+        <dt>Motion Samples Observed</dt>
+        <dd>${escapeHtml(motionSummary.observedCount ?? 0)}</dd>
+      </div>
+      <div class="diagnostic">
+        <dt>Event Samples Kept</dt>
+        <dd>${escapeHtml(motionSummary.retainedEventSampleCount ?? 0)}</dd>
+      </div>
+      <div class="diagnostic">
+        <dt>Comfort Events</dt>
+        <dd>${escapeHtml(activeTrip.comfortEvents?.length ?? 0)}</dd>
       </div>
       <div class="diagnostic">
         <dt>GPS Samples</dt>
-        <dd>${escapeHtml(activeTrip.streams.gps.length)}</dd>
+        <dd>${escapeHtml(activeTrip.streams?.gps?.length ?? 0)}</dd>
       </div>
       <div class="diagnostic">
         <dt>Wake Lock</dt>
@@ -356,10 +365,15 @@ function renderCapturedData(capturedData) {
   return `
     <div class="report-view-section">
       <h3>Captured Data</h3>
+      <p>Raw View uses captured Trip summaries and every detected Comfort Event before confidence weighting. Motion readings outside Comfort Events are counted but not kept.</p>
       <dl class="diagnostics" aria-label="Raw View captured data">
         <div class="diagnostic">
-          <dt>Motion Samples</dt>
-          <dd>${escapeHtml(capturedData.motionSampleCount)}</dd>
+          <dt>Motion Samples Observed</dt>
+          <dd>${escapeHtml(capturedData.motionSamplesObserved)}</dd>
+        </div>
+        <div class="diagnostic">
+          <dt>Event Samples Kept</dt>
+          <dd>${escapeHtml(capturedData.eventSamplesKept)}</dd>
         </div>
         <div class="diagnostic">
           <dt>GPS Samples</dt>

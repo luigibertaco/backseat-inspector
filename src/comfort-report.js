@@ -1,5 +1,3 @@
-import { detectComfortEvents } from "./comfort-events.js";
-
 const LOW_ACCURACY_THRESHOLD_METERS = 30;
 const EARTH_RADIUS_METERS = 6371000;
 const COMFORT_INDEX_EXPERIMENTAL = true;
@@ -18,20 +16,26 @@ const EVENT_IMPACT_WEIGHTS = {
   "rough-road-segment": 24,
 };
 
+// Builds the Comfort Report from what a schema "2" Trip stores: Comfort Events,
+// the captured motion summary, full GPS samples, and Confidence Markers.
+// Detection is never re-run here, because ordinary motion readings are not
+// part of the stored Trip (ADR 0004).
 export function createComfortReport(trip) {
   const durationSeconds = calculateDurationSeconds(trip?.timestamps);
-  const motionSamples = Array.isArray(trip?.streams?.motion) ? trip.streams.motion : [];
   const gpsSamples = Array.isArray(trip?.streams?.gps) ? trip.streams.gps : [];
   const confidenceMarkers = Array.isArray(trip?.confidenceMarkers) ? trip.confidenceMarkers : [];
   const approximateDistanceMeters = calculateApproximateDistanceMeters(gpsSamples);
-  const comfortEvents = detectComfortEvents(trip).map(addComfortEventId);
+  const comfortEvents = (Array.isArray(trip?.comfortEvents) ? trip.comfortEvents : []).map(
+    withComfortEventId,
+  );
+  const capturedData = createCapturedDataSummary(trip?.motionSummary, gpsSamples);
   const rawView = createComfortReportView({
     id: "raw",
     label: "Raw View",
     comfortEvents,
     confidenceMarkers,
     eventImpactMultiplier: DEFAULT_EVENT_IMPACT_MULTIPLIER,
-    capturedData: createCapturedDataSummary(motionSamples, gpsSamples),
+    capturedData,
   });
   const trustedView = createComfortReportView({
     id: "trusted",
@@ -39,7 +43,7 @@ export function createComfortReport(trip) {
     comfortEvents,
     confidenceMarkers,
     eventImpactMultiplier: calculateTrustedEventImpactMultiplier(confidenceMarkers),
-    capturedData: createCapturedDataSummary(motionSamples, gpsSamples),
+    capturedData,
   });
 
   return {
@@ -80,11 +84,16 @@ function createComfortReportView({
   };
 }
 
-function createCapturedDataSummary(motionSamples, gpsSamples) {
+function createCapturedDataSummary(motionSummary, gpsSamples) {
   return {
-    motionSampleCount: motionSamples.length,
+    motionSamplesObserved: finiteCount(motionSummary?.observedCount),
+    eventSamplesKept: finiteCount(motionSummary?.retainedEventSampleCount),
     gpsSampleCount: gpsSamples.length,
   };
+}
+
+function finiteCount(value) {
+  return Number.isFinite(value) ? value : 0;
 }
 
 function createPassengerComfortSummary(comfortEvents, eventImpactMultiplier) {
@@ -145,7 +154,7 @@ function createConfidenceAdjustment(confidenceMarkers, eventImpactMultiplier) {
   return {
     eventImpactMultiplier,
     explanation: hasAdjustment
-      ? "Confidence Markers reduced Comfort Event influence in this view without deleting raw Trip data."
+      ? "Confidence Markers reduced Comfort Event influence in this view without deleting captured Trip data."
       : "No Confidence Markers changed Comfort Event influence in this view.",
     markerCount: confidenceMarkers.length,
   };
@@ -242,9 +251,15 @@ function cloneArray(values) {
   return values.map((value) => structuredClone(value));
 }
 
-function addComfortEventId(event, index) {
+// Stored Comfort Events keep their own eventId. The fallback only covers
+// events stored without one, so Trip Review controls always have a key.
+function withComfortEventId(event, index) {
+  if (event?.eventId) {
+    return structuredClone(event);
+  }
+
   return {
-    ...event,
-    eventId: `${event.type}-${event.startedAtMs}-${event.endedAtMs}-${index}`,
+    ...structuredClone(event),
+    eventId: `${event?.type}-${event?.startedAtMs}-${event?.endedAtMs}-${index}`,
   };
 }
