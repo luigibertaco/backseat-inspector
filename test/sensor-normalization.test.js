@@ -34,6 +34,14 @@ test("motion timestamps stay monotonic across an interrupted-Trip reload", () =>
   assert.ok(firstSampleAfterReload.timestamp > lastSampleBeforeReload.timestamp);
 });
 
+test("motion timestamps already on the epoch clock are kept as-is", () => {
+  const clock = createEpochClock({ timeOrigin: PAGE_LOADED_AT });
+
+  const motion = normalizeMotionEvent(motionEvent(PAGE_LOADED_AT + 1250), clock);
+
+  assert.equal(motion.timestamp, PAGE_LOADED_AT + 1250);
+});
+
 test("motion timestamps fall back to the wall clock without a time origin", () => {
   const clock = createEpochClock({ timeOrigin: null, dateNow: () => PAGE_LOADED_AT + 42 });
 

@@ -1,3 +1,5 @@
+const EPOCH_LIKE_TIMESTAMP_MS = 1e12;
+
 /**
  * Puts every Trip stream on one Unix-epoch-millisecond clock.
  *
@@ -11,6 +13,8 @@ export function createEpochClock({
   performanceNow = () => globalThis.performance?.now?.(),
   dateNow = () => Date.now(),
 } = {}) {
+  // timeOrigin + performance.now() is monotonic but may drift slightly from GPS
+  // wall-clock time over very long Trips; that is fine for nearest-sample speed lookup.
   const hasTimeOrigin = Number.isFinite(timeOrigin);
 
   return {
@@ -19,6 +23,11 @@ export function createEpochClock({
       return Number.isFinite(elapsedMs) ? timeOrigin + elapsedMs : dateNow();
     },
     fromEventTimeStamp(timeStamp) {
+      // Some older WebKit builds report Event.timeStamp as epoch ms already.
+      if (Number.isFinite(timeStamp) && timeStamp > EPOCH_LIKE_TIMESTAMP_MS) {
+        return timeStamp;
+      }
+
       return hasTimeOrigin && Number.isFinite(timeStamp) ? timeOrigin + timeStamp : dateNow();
     },
   };
