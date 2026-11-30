@@ -912,3 +912,53 @@ test("Trip recorder persists one Confidence Marker per type on the recording Tri
   assert.deepEqual((await store.loadActiveTrip()).confidenceMarkers, [marker]);
   assert.deepEqual((await recorder.finishTrip()).confidenceMarkers, [marker]);
 });
+
+test("a Trip starts with its stopped-phone calibration and calibration Confidence Markers stored", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-calibrated",
+    deviceId: "device-local",
+    nowMs: () => 42_000,
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+  const calibration = {
+    mountingMode: "horizontal-console",
+    confidence: "low",
+    placement: { levelDegrees: 3, driftDegrees: 1, gravity: { x: 0, y: 0, z: 9.81 } },
+    stability: { rmsNoise: 0.9 },
+    sampleCount: 16,
+    warnings: ["Keep the stopped phone stable before starting a high-confidence Trip."],
+  };
+  const marker = { type: "unstable-phone", severity: "medium", reason: "Too much variation." };
+
+  const trip = await recorder.startTrip({
+    mountingMode: "horizontal-console",
+    calibration,
+    confidenceMarkers: [marker, { ...marker }],
+  });
+  recorder.dispose();
+
+  assert.deepEqual(trip.calibration, calibration);
+  assert.deepEqual(trip.confidenceMarkers, [{ ...marker, startedAtMs: 42_000 }], "deduplicated by type");
+  assert.deepEqual((await store.loadActiveTrip()).calibration, calibration);
+
+  calibration.confidence = "changed";
+  assert.equal(recorder.snapshot().calibration.confidence, "low", "stored as a copy");
+});
+
+test("a Trip started without calibration stores null calibration and no markers", async () => {
+  const recorder = createTripRecorder({
+    store: createMemoryTripStore(),
+    createTripId: () => "trip-plain",
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+
+  const trip = await recorder.startTrip({ mountingMode: "fixed-mount" });
+  recorder.dispose();
+
+  assert.equal(trip.calibration, null);
+  assert.deepEqual(trip.confidenceMarkers, []);
+});

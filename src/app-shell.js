@@ -83,6 +83,9 @@ function findMountingMode(mountingModeId) {
 }
 
 export function renderAppShell(shell = createAppShell(), permissionDiagnostics = null, tripRecording = null) {
+  const calibration = shell.currentScreen.id === "start" ? (tripRecording?.calibration ?? null) : null;
+  const calibrating = calibration?.status === "calibrating";
+
   return `
     <section class="${escapeHtml(renderPanelClass(shell, tripRecording?.comfortSignal))}" aria-labelledby="screen-title">
       <header class="app-header">
@@ -94,13 +97,59 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
       </header>
       <p class="screen-copy">${shell.currentScreen.body}</p>
       ${renderAppNotices(tripRecording?.error, tripRecording?.notices)}
-      ${renderMountingModes(shell)}
-      ${renderPermissionDiagnostics(shell, permissionDiagnostics)}
-      ${renderTripRecovery(shell, tripRecording?.recovery)}
+      ${renderCalibration(shell, calibration)}
+      ${calibrating ? "" : renderMountingModes(shell)}
+      ${calibrating ? "" : renderPermissionDiagnostics(shell, permissionDiagnostics)}
+      ${calibration ? "" : renderTripRecovery(shell, tripRecording?.recovery)}
       ${renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock)}
       ${renderComfortReport(shell, tripRecording?.activeTrip)}
       ${renderScreenTabs(shell)}
-      <button class="primary-action" type="button" data-action="primary">${shell.currentScreen.action}</button>
+      ${renderPrimaryAction(shell, calibration)}
+    </section>
+  `;
+}
+
+// While calibrating, Start Trip is disabled; once calibration has warnings,
+// its own actions (Calibrate again, Start anyway) replace Start Trip.
+function renderPrimaryAction(shell, calibration) {
+  if (shell.currentScreen.id === "start" && calibration?.status === "calibrating") {
+    return `<button class="primary-action" type="button" data-action="primary" disabled>Calibrating…</button>`;
+  }
+
+  if (shell.currentScreen.id === "start" && calibration?.status === "needs-decision") {
+    return "";
+  }
+
+  return `<button class="primary-action" type="button" data-action="primary">${shell.currentScreen.action}</button>`;
+}
+
+function renderCalibration(shell, calibration) {
+  if (shell.currentScreen.id !== "start" || !calibration) {
+    return "";
+  }
+
+  if (calibration.status === "calibrating") {
+    return `
+    <section class="calibration" role="status" aria-live="polite" aria-label="Calibration">
+      <h2>Calibrating</h2>
+      <p>Keep the car stopped and the phone still.</p>
+    </section>
+  `;
+  }
+
+  const warnings = calibration.result?.warnings ?? [];
+
+  return `
+    <section class="calibration" role="status" aria-live="polite" aria-label="Calibration">
+      <h2>Calibration warnings</h2>
+      <ul class="calibration-warnings">
+        ${warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}
+      </ul>
+      <p>Calibrate again, or start anyway: the Trusted View will then give Comfort Events less influence.</p>
+      <div class="calibration-actions">
+        <button type="button" data-calibration="again">Calibrate again</button>
+        <button type="button" data-calibration="start-anyway">Start anyway (lower confidence)</button>
+      </div>
     </section>
   `;
 }

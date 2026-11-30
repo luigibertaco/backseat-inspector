@@ -10,6 +10,14 @@ test("Trip dataset export JSON preserves stored schema 2 Trip data and derived C
     tripId: "trip-export",
     deviceId: "device-local",
     mountingMode: "fixed-mount",
+    calibration: {
+      mountingMode: "fixed-mount",
+      confidence: "high",
+      placement: { levelDegrees: 2.5, driftDegrees: 0.4, gravity: { x: 0.1, y: 0.2, z: 9.8 } },
+      stability: { rmsNoise: 0.02 },
+      sampleCount: 25,
+      warnings: [],
+    },
     status: "finished",
     timestamps: {
       startedAt: "2026-05-19T10:00:00.000Z",
@@ -72,6 +80,7 @@ test("Trip dataset export JSON preserves stored schema 2 Trip data and derived C
   assert.equal(exported.deviceId, "device-local");
   assert.equal(exported.mountingMode, "fixed-mount");
   assert.deepEqual(exported.timestamps, trip.timestamps);
+  assert.deepEqual(exported.calibration, trip.calibration);
   assert.deepEqual(exported.streams, { gps: trip.streams.gps });
   assert.deepEqual(exported.motionSummary, trip.motionSummary);
   assert.deepEqual(exported.comfortEvents, trip.comfortEvents);
@@ -82,4 +91,16 @@ test("Trip dataset export JSON preserves stored schema 2 Trip data and derived C
   assert.equal(exported.comfortReport.rawView.capturedData.eventSamplesKept, 0);
   assert.equal(exported.comfortReport.rawView.capturedData.gpsSampleCount, 2);
   assert.deepEqual(exported.tripReview, trip.tripReview);
+});
+
+test("Trip dataset export has null calibration for a Trip stored without one", () => {
+  const trip = compactTripFromMotionFixture({
+    schemaVersion: "2",
+    tripId: "trip-no-calibration",
+    status: "finished",
+    timestamps: { startedAt: "2026-05-19T10:00:00.000Z", finishedAt: "2026-05-19T10:00:01.000Z" },
+    streams: { motion: [], gps: [] },
+  });
+
+  assert.equal(JSON.parse(createTripDatasetExportJson(trip)).calibration, null);
 });

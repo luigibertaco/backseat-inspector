@@ -650,3 +650,43 @@ test("start screen shows a permission error message escaped in diagnostics", () 
   assert.match(html, /Error \(&lt;b&gt;gesture&lt;\/b&gt;\)/);
   assert.match(html, /Denied \(User denied\)/);
 });
+
+test("start screen shows a calm calibrating state with Start Trip disabled", () => {
+  const html = renderAppShell(createAppShell("start"), null, {
+    calibration: { status: "calibrating", mountingMode: "fixed-mount" },
+    recovery: { hasInterruptedTrip: true, trip: { timestamps: {} }, actions: ["continue"] },
+  });
+
+  assert.match(html, /aria-label="Calibration"/);
+  assert.match(html, /Keep the car stopped and the phone still/);
+  assert.match(html, /data-action="primary" disabled>Calibrating/);
+  assert.doesNotMatch(html, /data-mounting-mode=/, "mounting mode is fixed while calibrating");
+  assert.doesNotMatch(html, /data-trip-recovery=/);
+  assert.doesNotMatch(html, /data-calibration=/);
+});
+
+test("start screen shows escaped calibration warnings with Calibrate again and Start anyway", () => {
+  const html = renderAppShell(createAppShell("start"), null, {
+    calibration: {
+      status: "needs-decision",
+      mountingMode: "fixed-mount",
+      result: { warnings: ["Phone <b>moved</b> & slipped"] },
+    },
+  });
+
+  assert.match(html, /Calibration warnings/);
+  assert.match(html, /<li>Phone &lt;b&gt;moved&lt;\/b&gt; &amp; slipped<\/li>/);
+  assert.match(html, /data-calibration="again">Calibrate again</);
+  assert.match(html, /data-calibration="start-anyway">Start anyway \(lower confidence\)</);
+  assert.match(html, /data-mounting-mode="horizontal-console"/, "mounting mode can change before calibrating again");
+  assert.doesNotMatch(html, /data-action="primary"/, "the warning actions replace Start Trip");
+});
+
+test("calibration state is not shown off the start screen", () => {
+  const html = renderAppShell(createAppShell("comfort-report"), null, {
+    calibration: { status: "calibrating" },
+  });
+
+  assert.doesNotMatch(html, /aria-label="Calibration"/);
+  assert.match(html, /data-action="primary">Review Report/);
+});

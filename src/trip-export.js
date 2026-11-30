@@ -19,6 +19,9 @@ export function createTripDatasetExport(trip, { algorithmVersion = DEFAULT_ALGOR
     status: trip.status,
     timestamps: clone(trip.timestamps ?? {}),
     mountingMode: trip.mountingMode ?? null,
+    // Stopped-phone calibration from the start of the Trip (null for Trips
+    // stored before calibration was kept).
+    calibration: trip.calibration ? clone(trip.calibration) : null,
     // Schema "2" keeps full GPS samples but no Trip-length motion stream.
     streams: {
       gps: cloneArray(trip.streams?.gps),

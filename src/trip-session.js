@@ -1,4 +1,9 @@
 import { formatActionError } from "./app-shell.js";
+import { calibrateStoppedPhone, createTripCalibration } from "./calibration.js";
+import {
+  CALIBRATION_DURATION_MS,
+  collectCalibrationSamples as collectDefaultCalibrationSamples,
+} from "./calibration-capture.js";
 import { createComfortSignal as createDefaultComfortSignal } from "./comfort-signal.js";
 import { describeMotionBlock } from "./permissions.js";
 import { createRenderScheduler } from "./render-scheduler.js";
@@ -30,6 +35,15 @@ export const COMFORT_SIGNAL_DECAY_INTERVAL_MS = 250;
  * `start()` and `continueInterrupted()` call `permissionFlow.requestFromUserAction()`
  * synchronously, before any await, so the request stays inside the user
  * gesture that called the command.
+ *
+ * Starting a Trip calibrates first: `state.calibration` is
+ * `{ status: "calibrating" }` while `collectCalibrationSamples` gathers
+ * stopped-phone readings for `calibrationDurationMs`. A high-confidence
+ * calibration starts recording right away; otherwise `state.calibration` is
+ * `{ status: "needs-decision", result }` and the user chooses
+ * `calibrateAgain()` or `startAnyway()` (the Trip then carries the
+ * calibration's Confidence Markers). Continuing an interrupted Trip keeps its
+ * stored calibration and does not calibrate again.
  */
 export function createTripSession({
   permissionFlow,
@@ -44,6 +58,8 @@ export function createTripSession({
   createCapture,
   createWakeLock,
   createComfortSignal = () => createDefaultComfortSignal(),
+  collectCalibrationSamples = (options) => collectDefaultCalibrationSamples(options),
+  calibrationDurationMs = CALIBRATION_DURATION_MS,
   clock = createEpochClock(),
   timers = globalThis,
   renderScheduler: schedulerOptions = {},
@@ -59,6 +75,12 @@ export function createTripSession({
   let comfortSignal = null;
   let comfortSignalTimer = null;
   let wakeLock = null;
+  // null, { status: "calibrating", mountingMode }, or
+  // { status: "needs-decision", mountingMode, result }.
+  let calibration = null;
+  // Bumped by each calibration run and by anything that supersedes it, so a
+  // stale calibration result is ignored.
+  let calibrationRun = 0;
 
   const liveRenderScheduler = createRenderScheduler({ ...schedulerOptions, render: () => renderLive() });
   // Finish order lives in createTripFinisher: stop capture, finish in the
@@ -84,6 +106,7 @@ export function createTripSession({
         recordingStatus: recorder?.recordingStatus() ?? null,
         comfortSignal: comfortSignal?.snapshot(),
         wakeLock: wakeLock?.snapshot(),
+        calibration,
         error,
         notices,
       };
@@ -113,13 +136,41 @@ export function createTripSession({
       liveRenderScheduler.cancel();
     },
     start({ mountingMode } = {}) {
+      // A second tap while calibrating must not start a second calibration.
+      if (calibration?.status === "calibrating") {
+        return Promise.resolve();
+      }
+
       error = null;
+      calibration = null;
       // Synchronous, so the permission request stays inside the user gesture.
-      return beginRecordingAfterPermission(permissionFlow.requestFromUserAction(), async () => {
-        recorder = createRecorder({ store, deviceId });
-        await recorder.startTrip({ mountingMode });
-        await refreshTripRecovery();
-      });
+      const permissionRequest = permissionFlow.requestFromUserAction();
+
+      return (async () => {
+        if (await permissionsBlocked(permissionRequest)) {
+          return;
+        }
+
+        await calibrateThenStart(mountingMode);
+      })();
+    },
+    /** Re-runs calibration after warnings, with the (possibly changed) mounting mode. */
+    calibrateAgain({ mountingMode = calibration?.mountingMode } = {}) {
+      if (calibration?.status !== "needs-decision") {
+        return Promise.resolve();
+      }
+
+      error = null;
+      return calibrateThenStart(mountingMode);
+    },
+    /** Starts recording despite calibration warnings, with lower confidence. */
+    startAnyway() {
+      if (calibration?.status !== "needs-decision") {
+        return Promise.resolve();
+      }
+
+      error = null;
+      return startCalibratedTrip(calibration.result);
     },
     continueInterrupted() {
       error = null;
@@ -129,11 +180,22 @@ export function createTripSession({
       }
 
       const continuedRecovery = recovery;
+      // Continuing keeps the Trip's stored calibration; any calibration in
+      // progress for a new Trip is abandoned.
+      cancelCalibration();
 
       // Permissions do not survive a reload; re-request them from this click.
-      return beginRecordingAfterPermission(permissionFlow.requestFromUserAction(), async () => {
-        recorder = await continuedRecovery.continueTrip();
-      });
+      const permissionRequest = permissionFlow.requestFromUserAction();
+
+      return (async () => {
+        if (await permissionsBlocked(permissionRequest)) {
+          return;
+        }
+
+        await beginRecording(async () => {
+          recorder = await continuedRecovery.continueTrip();
+        });
+      })();
     },
     async finishRecovered() {
       error = null;
@@ -210,17 +272,71 @@ export function createTripSession({
     error = formatError(caught);
   }
 
-  // Start and continue share this path. `permissionRequest` was started
-  // synchronously by the command; `openRecorder` sets `recorder` (before its
-  // first await where it can, so a failure disposes it).
-  async function beginRecordingAfterPermission(permissionRequest, openRecorder) {
+  // `permissionRequest` was started synchronously by the command. Returns
+  // true (with `error` explaining why) when motion is blocked.
+  async function permissionsBlocked(permissionRequest) {
     const permissions = await permissionRequest;
     error = describeMotionBlock(permissions);
+    return Boolean(error);
+  }
 
-    if (error) {
+  // Collects stopped-phone readings, then starts recording when calibration
+  // has high confidence, or waits for the user's choice when it has warnings.
+  async function calibrateThenStart(mountingMode) {
+    const run = ++calibrationRun;
+
+    calibration = { status: "calibrating", mountingMode };
+    requestFullRender();
+
+    let samples;
+
+    try {
+      samples = await collectCalibrationSamples({ clock, durationMs: calibrationDurationMs, timers });
+    } catch (caught) {
+      if (run === calibrationRun) {
+        calibration = null;
+      }
+
+      throw caught;
+    }
+
+    if (run !== calibrationRun) {
       return;
     }
 
+    const result = calibrateStoppedPhone({ mountingMode, samples });
+
+    if (result.canStartHighConfidence) {
+      await startCalibratedTrip(result);
+      return;
+    }
+
+    calibration = { status: "needs-decision", mountingMode, result };
+    requestFullRender();
+  }
+
+  function startCalibratedTrip(result) {
+    cancelCalibration();
+    return beginRecording(async () => {
+      recorder = createRecorder({ store, deviceId });
+      await recorder.startTrip({
+        mountingMode: result.mountingMode,
+        calibration: createTripCalibration(result),
+        confidenceMarkers: result.confidenceMarkers,
+      });
+      await refreshTripRecovery();
+    });
+  }
+
+  function cancelCalibration() {
+    calibrationRun += 1;
+    calibration = null;
+  }
+
+  // Start and continue share this path once permissions are granted.
+  // `openRecorder` sets `recorder` (before its first await where it can, so a
+  // failure disposes it).
+  async function beginRecording(openRecorder) {
     await withCaptureCleanup(async () => {
       await openRecorder();
       // While recording, the screen reads recorder.recordingStatus(); the

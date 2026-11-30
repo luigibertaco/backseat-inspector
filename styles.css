@@ -294,6 +294,7 @@ h1 {
   display: block;
 }
 
+.calibration,
 .trip-recovery {
   display: grid;
   gap: 12px;
@@ -303,26 +304,38 @@ h1 {
   background: #fbfcfa;
 }
 
+.calibration h2,
+.calibration p,
+.calibration-warnings,
 .trip-recovery h2,
 .trip-recovery p {
   margin: 0;
 }
 
+.calibration h2,
 .trip-recovery h2 {
   font-size: 1rem;
 }
 
+.calibration-warnings {
+  padding-left: 1.2em;
+  line-height: 1.45;
+}
+
+.calibration p,
 .trip-recovery p {
   color: #46524c;
   font-size: 0.9rem;
 }
 
+.calibration-actions,
 .recovery-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
 
+.calibration-actions button,
 .recovery-actions button {
   min-height: 40px;
   padding: 0 12px;

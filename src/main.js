@@ -1,3 +1,4 @@
+import { collectCalibrationSamples } from "./calibration-capture.js";
 import { createAppShell, renderAppShell, renderRecordingLiveView } from "./app-shell.js";
 import { createComfortReport } from "./comfort-report.js";
 import { bindTripPersistenceLifecycle } from "./page-lifecycle.js";
@@ -30,6 +31,7 @@ const session = createTripSession({
   requestFullRender: render,
   renderLive,
   createCapture: (options) => createBrowserTripCapture({ ...options, browser: globalThis }),
+  collectCalibrationSamples: (options) => collectCalibrationSamples({ ...options, browser: globalThis }),
   createWakeLock: (options) => createBrowserWakeLockController(globalThis, options),
 });
 
@@ -86,6 +88,12 @@ async function runUserAction(control, action) {
   }
 }
 
+const CALIBRATION_COMMANDS = {
+  // Uses the mounting mode selected now, so it can be changed after a warning.
+  again: () => session.calibrateAgain({ mountingMode: shell.currentMountingMode.id }),
+  "start-anyway": () => session.startAnyway(),
+};
+
 const RECOVERY_COMMANDS = {
   continue: () => session.continueInterrupted(),
   finish: () => session.finishRecovered(),
@@ -114,6 +122,12 @@ async function handleClick(control) {
     control.disabled = true;
     await RECOVERY_COMMANDS[control.dataset.tripRecovery]?.();
     render();
+    return;
+  }
+
+  if (control.dataset.calibration) {
+    control.disabled = true;
+    await CALIBRATION_COMMANDS[control.dataset.calibration]?.();
     return;
   }
 

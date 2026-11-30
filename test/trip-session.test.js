@@ -11,6 +11,20 @@ import {
 import { createTripReview } from "../src/trip-review.js";
 import { createTripSession } from "../src/trip-session.js";
 
+function stableCalibrationSamples() {
+  return Array.from({ length: 16 }, (_, index) => ({
+    timestamp: 1_000 + index * 100,
+    accelerationIncludingGravity: { x: index % 2 ? 0.01 : -0.01, y: 0, z: 9.81 },
+  }));
+}
+
+function unstableCalibrationSamples() {
+  return Array.from({ length: 16 }, (_, index) => ({
+    timestamp: 1_000 + index * 100,
+    accelerationIncludingGravity: { x: index % 2 ? 0.9 : -0.9, y: index % 3 ? 0.55 : -0.55, z: 9.81 },
+  }));
+}
+
 const GRANTED = { motion: { permission: "granted" }, orientation: { permission: "granted" } };
 const DENIED = { motion: { permission: "denied" }, orientation: { permission: "denied" } };
 
@@ -49,7 +63,11 @@ function createHarness({
   wakeLockRelease = async () => {},
   wakeLockRequest = async () => {},
   captureStart = () => {},
+  // Each calibration run takes the next entry (the last one repeats); an
+  // entry may be an array of samples or a function returning a promise.
+  calibrationRuns = [stableCalibrationSamples()],
 } = {}) {
+  const calibrationCalls = [];
   const steps = [];
   const timers = createFakeTimers();
   const recorderTimers = createFakeTimers();
@@ -138,6 +156,13 @@ function createHarness({
       wakeLocks.push(wakeLock);
       return wakeLock;
     },
+    collectCalibrationSamples: (options) => {
+      steps.push("calibration-collect");
+      calibrationCalls.push(options);
+      const run = calibrationRuns[Math.min(calibrationCalls.length - 1, calibrationRuns.length - 1)];
+      return typeof run === "function" ? run(options) : Promise.resolve(structuredClone(run));
+    },
+    calibrationDurationMs: 2_500,
     clock: { now: () => 1_000 },
     timers,
     renderScheduler: {
@@ -156,6 +181,7 @@ function createHarness({
     captures,
     wakeLocks,
     permissionFlow,
+    calibrationCalls,
     get screen() {
       return screen;
     },
@@ -262,6 +288,8 @@ test("denied motion permission starts no Trip and explains why", async () => {
   await harness.session.start({ mountingMode: "fixed-mount" });
 
   assert.match(harness.session.state.error, /Motion access was not allowed/);
+  assert.equal(harness.calibrationCalls.length, 0, "no calibration without motion access");
+  assert.equal(harness.session.state.calibration, null);
   assert.equal(harness.captures.length, 0);
   assert.equal(harness.wakeLocks.length, 0);
   assert.equal(harness.session.recorder, null);
@@ -413,4 +441,165 @@ test("dismissing notices clears the error and notices", async () => {
   harness.session.dismissNotices();
   assert.equal(harness.session.state.error, null);
   assert.deepEqual(harness.session.state.notices, []);
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+test("starting calibrates the stopped phone first, then a high-confidence calibration starts recording", async () => {
+  const collecting = deferred();
+  const harness = createHarness({ calibrationRuns: [() => collecting.promise] });
+  const { session } = harness;
+
+  const starting = session.start({ mountingMode: "horizontal-console" });
+  assert.equal(harness.permissionFlow.requests, 1, "permission requested before any await");
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(session.state.calibration.status, "calibrating");
+  assert.equal(harness.calibrationCalls[0].durationMs, 2_500);
+  assert.ok(harness.fullRenders > 0, "the calibrating state is rendered");
+  assert.equal(harness.captures.length, 0, "no recording while calibrating");
+  assert.equal(session.recorder, null);
+  // A second tap while calibrating is ignored.
+  await session.start({ mountingMode: "horizontal-console" });
+  assert.equal(harness.permissionFlow.requests, 1);
+
+  collecting.resolve(stableCalibrationSamples());
+  await starting;
+
+  assert.equal(session.state.calibration, null);
+  assert.equal(harness.screen, "recording");
+  assert.deepEqual(
+    harness.steps.slice(0, 3),
+    ["permission-request", "calibration-collect", "capture-start"],
+  );
+  const stored = await harness.store.loadActiveTrip();
+  assert.equal(stored.calibration.mountingMode, "horizontal-console");
+  assert.equal(stored.calibration.confidence, "high");
+  assert.equal(stored.calibration.sampleCount, 16);
+  assert.ok(stored.calibration.placement.levelDegrees < 5);
+  assert.ok(Number.isFinite(stored.calibration.stability.rmsNoise));
+  assert.deepEqual(stored.calibration.warnings, []);
+  assert.deepEqual(stored.confidenceMarkers, []);
+
+  await session.finish();
+  const report = createComfortReport(session.state.activeTrip);
+  assert.equal(report.trustedView.confidenceAdjustment.eventImpactMultiplier, 1);
+});
+
+test("calibration warnings wait for a choice; Start anyway records with lower-confidence markers", async () => {
+  const harness = createHarness({ calibrationRuns: [unstableCalibrationSamples()] });
+  const { session } = harness;
+
+  await session.start({ mountingMode: "fixed-mount" });
+
+  assert.equal(session.state.calibration.status, "needs-decision");
+  assert.match(session.state.calibration.result.warnings.join("\n"), /stable/i);
+  assert.equal(harness.screen, "start");
+  assert.equal(harness.captures.length, 0);
+  assert.equal(await harness.store.loadActiveTrip(), null, "no Trip before the choice");
+
+  await session.startAnyway();
+
+  assert.equal(session.state.calibration, null);
+  assert.equal(harness.screen, "recording");
+  assert.equal(harness.permissionFlow.requests, 1, "no second permission request");
+  await session.finish();
+
+  const trip = session.state.activeTrip;
+  assert.equal(trip.calibration.confidence, "low");
+  assert.match(trip.calibration.warnings.join("\n"), /stable/i);
+  const marker = trip.confidenceMarkers.find((entry) => entry.type === "unstable-phone");
+  assert.ok(marker, "calibration marker stored on the Trip");
+  assert.equal(marker.startedAtMs, 50_000);
+  assert.equal(marker.affectsEventInfluence, undefined);
+  const report = createComfortReport(trip);
+  assert.equal(report.trustedView.confidenceAdjustment.eventImpactMultiplier, 0.7);
+  assert.equal(report.rawView.confidenceAdjustment.eventImpactMultiplier, 1);
+});
+
+test("Calibrate again re-runs calibration with the chosen mounting mode", async () => {
+  const harness = createHarness({
+    calibrationRuns: [unstableCalibrationSamples(), stableCalibrationSamples()],
+  });
+  const { session } = harness;
+
+  await session.start({ mountingMode: "fixed-mount" });
+  assert.equal(session.state.calibration.status, "needs-decision");
+
+  await session.calibrateAgain({ mountingMode: "horizontal-console" });
+
+  assert.equal(harness.calibrationCalls.length, 2);
+  assert.equal(harness.permissionFlow.requests, 1);
+  assert.equal(harness.screen, "recording");
+  const stored = await harness.store.loadActiveTrip();
+  assert.equal(stored.mountingMode, "horizontal-console");
+  assert.equal(stored.calibration.confidence, "high");
+  assert.deepEqual(stored.confidenceMarkers, []);
+  await session.finish();
+});
+
+test("no motion readings during calibration is a warning that still allows Start anyway", async () => {
+  const harness = createHarness({ calibrationRuns: [[]] });
+  const { session } = harness;
+
+  await session.start({ mountingMode: "fixed-mount" });
+
+  assert.equal(session.state.calibration.status, "needs-decision");
+  assert.match(session.state.calibration.result.warnings[0], /No motion readings/);
+
+  await session.startAnyway();
+  await session.finish();
+
+  const trip = session.state.activeTrip;
+  assert.equal(trip.calibration.sampleCount, 0);
+  assert.equal(trip.calibration.placement.levelDegrees, null);
+  assert.equal(trip.confidenceMarkers[0].type, "calibration-insufficient");
+  assert.equal(createComfortReport(trip).trustedView.confidenceAdjustment.eventImpactMultiplier, 0.7);
+});
+
+test("calibration choices do nothing when no calibration is waiting", async () => {
+  const harness = createHarness();
+
+  await harness.session.startAnyway();
+  await harness.session.calibrateAgain();
+
+  assert.equal(harness.calibrationCalls.length, 0);
+  assert.equal(harness.captures.length, 0);
+});
+
+test("continuing an interrupted Trip keeps its stored calibration without calibrating again", async () => {
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-calibrated",
+    deviceId: "device-1",
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  const calibration = { mountingMode: "fixed-mount", confidence: "low", sampleCount: 3, warnings: ["few"] };
+  await recorder.startTrip({
+    mountingMode: "fixed-mount",
+    calibration,
+    confidenceMarkers: [{ type: "calibration-insufficient", severity: "medium", reason: "few" }],
+  });
+  recorder.dispose();
+
+  const harness = createHarness({ store });
+  await harness.session.initialize();
+  await harness.session.continueInterrupted();
+
+  assert.equal(harness.calibrationCalls.length, 0);
+  assert.equal(harness.screen, "recording");
+  await harness.session.finish();
+  const trip = harness.session.state.activeTrip;
+  assert.deepEqual(trip.calibration, calibration);
+  assert.ok(trip.confidenceMarkers.some((marker) => marker.type === "calibration-insufficient"));
 });

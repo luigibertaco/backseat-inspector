@@ -13,9 +13,9 @@ The MVP is under active development as a small, static web app with modular brow
 MVP flow:
 
 1. Open the app in iPhone Safari over HTTPS.
-2. Grant motion and location permissions from an explicit user action.
-3. Choose the phone mounting mode.
-4. Calibrate while the car is stopped.
+2. Choose the phone mounting mode.
+3. Tap Start Trip to grant motion and location permissions from that explicit user action.
+4. Calibrate while the car is stopped (about 2.5 s). If calibration warns, calibrate again or start anyway; a lower-confidence start adds its Confidence Markers to the Trip.
 5. Record the Trip with a minimal, non-distracting Comfort Signal.
 6. Finish the Trip and review the generated Comfort Report.
 7. Add Event Labels and export the full local dataset as JSON.

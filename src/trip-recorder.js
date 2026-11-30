@@ -78,12 +78,16 @@ export function createTripRecorder({
   }
 
   return {
-    async startTrip({ mountingMode } = {}) {
+    // `calibration` is the stopped-phone calibration kept on the Trip (see
+    // createTripCalibration); `confidenceMarkers` (e.g. calibration warnings)
+    // apply to the whole Trip from its start.
+    async startTrip({ mountingMode, calibration = null, confidenceMarkers = [] } = {}) {
       activeTrip = {
         schemaVersion,
         tripId: createTripId(),
         deviceId,
         mountingMode,
+        calibration: calibration ? clone(calibration) : null,
         status: "recording",
         timestamps: {
           startedAt: now(),
@@ -97,6 +101,12 @@ export function createTripRecorder({
         nextComfortEventSequence: 1,
         confidenceMarkers: [],
       };
+      const startedAtMs = nowMs();
+
+      for (const marker of confidenceMarkers) {
+        addConfidenceMarker(activeTrip, { startedAtMs, ...clone(marker) });
+      }
+
       detector = createDetector();
       await persist();
       startSummaryCheckpoints();
@@ -863,6 +873,7 @@ function normalizeCompactTrip(trip) {
   trip.comfortEvents = Array.isArray(trip.comfortEvents) ? trip.comfortEvents : [];
   trip.nextComfortEventSequence = resolveNextComfortEventSequence(trip);
   trip.confidenceMarkers ??= [];
+  trip.calibration ??= null;
   return trip;
 }
 
