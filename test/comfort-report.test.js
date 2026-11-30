@@ -2,6 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createComfortReport } from "../src/comfort-report.js";
+import {
+  createEventDetailReducedMarker,
+  createStoragePersistenceFailedMarker,
+} from "../src/trip-storage-budget.js";
 import { compactTripFromMotionFixture } from "./support/compact-trip.js";
 
 test("Comfort Report calculates GPS aggregates from a finished Trip", () => {
@@ -170,6 +174,34 @@ test("a gps-unavailable Confidence Marker is listed but does not reduce Trusted 
     report.trustedView.passengerComfort.comfortIndex,
     report.rawView.passengerComfort.comfortIndex,
   );
+});
+
+test("storage markers keep full Trusted View influence unless persistence failure lost data", () => {
+  const withStorageMarkers = tripWithEventsAndConfidenceMarkers();
+  withStorageMarkers.confidenceMarkers = [
+    createEventDetailReducedMarker({ startedAtMs: 1 }),
+    createStoragePersistenceFailedMarker({ startedAtMs: 2 }),
+  ];
+
+  const report = createComfortReport(withStorageMarkers);
+
+  assert.deepEqual(
+    report.confidenceMarkers.map((marker) => [marker.type, marker.severity]),
+    [
+      ["event-detail-reduced", "medium"],
+      ["storage-persistence-failed", "high"],
+    ],
+  );
+  assert.equal(report.trustedView.confidenceAdjustment.eventImpactMultiplier, 1);
+  assert.deepEqual(
+    report.trustedView.passengerComfort.comfortIndex,
+    report.rawView.passengerComfort.comfortIndex,
+  );
+
+  const withDataLoss = tripWithEventsAndConfidenceMarkers();
+  withDataLoss.confidenceMarkers = [createStoragePersistenceFailedMarker({ dataLost: true })];
+
+  assert.ok(createComfortReport(withDataLoss).trustedView.confidenceAdjustment.eventImpactMultiplier < 1);
 });
 
 test("calibration markers still reduce Trusted View influence alongside a gps-unavailable marker", () => {

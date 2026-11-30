@@ -516,6 +516,7 @@ test("recording status labels each Storage state and escapes the status values",
 
   assert.match(status("saved"), /<dt>Storage<\/dt>\s*<dd>Saved<\/dd>/);
   assert.match(status("memory-only"), /<dt>Storage<\/dt>\s*<dd>Memory only<\/dd>/);
+  assert.match(status("tight"), /<dt>Storage<\/dt>\s*<dd>Tight<\/dd>/);
   assert.match(status("failed"), /<dt>Storage<\/dt>\s*<dd>Not saved<\/dd>/);
   assert.match(status(null), /<dt>Storage<\/dt>\s*<dd>Not saved yet<\/dd>/);
   assert.match(status("saved"), /<dt>Event Samples Kept<\/dt>\s*<dd>3<\/dd>/);

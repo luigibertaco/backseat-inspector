@@ -121,6 +121,8 @@ export function renderRecordingLiveView(shell, tripRecording = null) {
 
 const STORAGE_STATUS_LABELS = {
   saved: "Saved",
+  // Calm wording: nothing is lost yet; Event Motion Detail may be reduced.
+  tight: "Tight",
   "memory-only": "Memory only",
   failed: "Not saved",
 };

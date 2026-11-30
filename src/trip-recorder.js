@@ -5,6 +5,13 @@ import {
   findNearestSpeedMetersPerSecond,
 } from "./comfort-events.js";
 import { createMotionSummary, observeMotionSample } from "./motion-summary.js";
+import {
+  createEventDetailReducedMarker,
+  createStoragePersistenceFailedMarker,
+  enforceTripStorageBudget,
+  isTripSizeTight,
+  measureTripSize,
+} from "./trip-storage-budget.js";
 
 // Schema "2" is the compact Trip contract from ADR 0004: full GPS samples,
 // captured motion summaries, stored Comfort Events, and Confidence Markers.
@@ -39,12 +46,21 @@ export function createTripRecorder({
   gpsPersistIntervalMs = DEFAULT_GPS_PERSIST_INTERVAL_MS,
   setTimeout: startTimeout = (callback, ms) => globalThis.setTimeout(callback, ms),
   clearTimeout: stopTimeout = (handle) => globalThis.clearTimeout(handle),
+  // Millisecond clock for Confidence Marker times (kept apart from `now` so
+  // marker bookkeeping never shifts Trip timestamps).
+  nowMs = () => Date.now(),
 } = {}) {
   let activeTrip = initialTrip ? normalizeCompactTrip(clone(initialTrip)) : null;
   // True when the in-memory Trip has changes (only motion summary updates)
   // that have not been written yet.
   let hasUnsavedChanges = false;
-  let storageStatus = initialTrip ? describeStorePersistence(store) : null;
+  // Outcome of the latest write: null before any, "saved", or "failed" (the
+  // store threw, or the Trip was over budget with no Event Motion Detail left
+  // to reduce). See currentStorageStatus().
+  let lastWriteOutcome = initialTrip ? "saved" : null;
+  let tripSizeChars = activeTrip ? measureTripSize(activeTrip) : 0;
+  // While finishing, repeat finish calls share this promise (no double finish).
+  let finishing = null;
   let checkpointTimer = null;
   // GPS write cooldown: while it runs, GPS samples set gpsWritePending and
   // one trailing write happens when it ends.
@@ -127,13 +143,10 @@ export function createTripRecorder({
     },
     async recordConfidenceMarker(marker) {
       ensureRecording(activeTrip);
-      activeTrip.confidenceMarkers ??= [];
-
-      if (activeTrip.confidenceMarkers.some((existing) => existing.type === marker.type)) {
+      if (!addConfidenceMarker(activeTrip, clone(marker))) {
         return null;
       }
 
-      activeTrip.confidenceMarkers.push(clone(marker));
       await persist();
       return clone(marker);
     },
@@ -153,20 +166,42 @@ export function createTripRecorder({
       await persist();
       return true;
     },
-    async finishTrip() {
-      ensureRecording(activeTrip);
+    // Finishing order (the caller stops browser capture first):
+    // 1. stop background writes; 2. set one stable `finishedAt`; 3. force-
+    // finalize pending Comfort Events (their Event Motion Detail notes an
+    // incomplete post window); 4. trim to the storage budget; 5. attempt the
+    // final save. Steps 1-3 run synchronously, so no reading can slip in
+    // between. A failed final save never rejects: it adds a
+    // `storage-persistence-failed` Confidence Marker and resolves with the
+    // in-memory Trip so the Comfort Report can still be shown. Calls made
+    // while finishing share the same result.
+    finishTrip() {
+      if (finishing) {
+        return finishing;
+      }
+
+      try {
+        ensureRecording(activeTrip);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+
+      const trip = activeTrip;
+
       stopTimers();
-      // Force-finalize open and pending Comfort Events so recent events are
-      // kept; their Event Motion Detail notes an incomplete post window.
-      storeFinalizedComfortEvents(activeTrip, detector.finish());
-      const finishedTrip = await finishStoredTrip({
-        store,
-        trip: activeTrip,
-        finishedAt: now(),
+      trip.timestamps = { ...trip.timestamps, finishedAt: now() };
+      storeFinalizedComfortEvents(trip, detector.finish());
+      trip.status = "finished";
+
+      finishing = persistFinishedTrip({ store, trip, nowMs }).finally(() => {
+        activeTrip = null;
+        hasUnsavedChanges = false;
+        finishing = null;
       });
-      activeTrip = null;
-      hasUnsavedChanges = false;
-      return finishedTrip;
+      return finishing;
+    },
+    get isFinishing() {
+      return finishing !== null;
     },
     // Stops background writes (summary checkpoints and the trailing GPS
     // write) without finishing the Trip, e.g. when capture is abandoned and
@@ -196,7 +231,7 @@ export function createTripRecorder({
         eventSamplesKept: activeTrip.motionSummary?.retainedEventSampleCount ?? 0,
         comfortEvents: activeTrip.comfortEvents.length,
         gpsSamples: activeTrip.streams.gps.length,
-        storage: storageStatus,
+        storage: currentStorageStatus(),
       };
     },
     // Full deep copy of the active Trip. Not for per-reading use.
@@ -205,18 +240,71 @@ export function createTripRecorder({
     },
   };
 
+  // Every write first holds the Trip to the storage budget. A Trip still over
+  // budget with no Event Motion Detail left is not written (the stored copy
+  // keeps its last good state for recovery); the in-memory Trip keeps
+  // everything and gets a `storage-persistence-failed` marker. A store that
+  // throws, or silently falls back to memory during this write, gets the same
+  // marker (once per Trip); a throw is still rethrown to the caller.
   async function persist() {
+    const trip = activeTrip;
+    const budget = holdTripToBudget(trip, nowMs);
+
+    tripSizeChars = budget.sizeChars;
+
+    if (!budget.withinBudget) {
+      lastWriteOutcome = "failed";
+      hasUnsavedChanges = true;
+      addConfidenceMarker(trip, createStoragePersistenceFailedMarker({ startedAtMs: nowMs(), overBudget: true }));
+      stopGpsCooldown();
+      return;
+    }
+
+    const wasPersistent = store?.persistent !== false;
+
     try {
-      await persistActiveTrip(store, activeTrip);
+      await persistActiveTrip(store, trip);
     } catch (error) {
-      storageStatus = "failed";
+      lastWriteOutcome = "failed";
+      hasUnsavedChanges = true;
+      addConfidenceMarker(trip, createStoragePersistenceFailedMarker({ startedAtMs: nowMs() }));
       throw error;
     }
 
+    lastWriteOutcome = "saved";
     hasUnsavedChanges = false;
-    storageStatus = describeStorePersistence(store);
+
+    if (wasPersistent && store?.persistent === false) {
+      // The write landed in the memory fallback: it will not survive a reload.
+      // The marker is written to that fallback with the next write.
+      hasUnsavedChanges = addConfidenceMarker(
+        trip,
+        createStoragePersistenceFailedMarker({ startedAtMs: nowMs() }),
+      );
+    }
+
     // Any write includes the GPS samples a trailing write was waiting for.
     stopGpsCooldown();
+  }
+
+  // Storage status shown while recording: "saved" after a successful write,
+  // "tight" once the Trip passes about 1.5 MB, "memory-only" when the store
+  // has fallen back to memory (it will not survive a reload), and "failed"
+  // when the latest write threw or the Trip could not be held to budget.
+  function currentStorageStatus() {
+    if (lastWriteOutcome === null) {
+      return null;
+    }
+
+    if (lastWriteOutcome === "failed") {
+      return "failed";
+    }
+
+    if (store?.persistent === false) {
+      return "memory-only";
+    }
+
+    return isTripSizeTight(tripSizeChars) ? "tight" : "saved";
   }
 
   function startGpsCooldown() {
@@ -294,13 +382,6 @@ export function createTripRecorder({
   }
 }
 
-// Storage status shown while recording: "saved" after a successful write,
-// "memory-only" when the store fell back to memory (it will not survive a
-// reload), and "failed" (set by the recorder) when a write threw.
-function describeStorePersistence(store) {
-  return store?.persistent === false ? "memory-only" : "saved";
-}
-
 export async function recoverInterruptedTrip({ store, now = () => new Date().toISOString() } = {}) {
   await store?.discardStaleSchemaTrips?.();
   let interruptedTrip = await store?.loadActiveTrip?.();
@@ -343,11 +424,11 @@ export async function recoverInterruptedTrip({ store, now = () => new Date().toI
       });
     },
     async finishTrip() {
-      return finishStoredTrip({
-        store,
-        trip: interruptedTrip,
-        finishedAt: now(),
-      });
+      const trip = clone(interruptedTrip);
+
+      trip.status = "finished";
+      trip.timestamps = { ...trip.timestamps, finishedAt: now() };
+      return persistFinishedTrip({ store, trip });
     },
     async discardTrip() {
       await store.clearActiveTrip();
@@ -589,19 +670,76 @@ async function persistActiveTrip(store, trip) {
   await store.saveActiveTrip(trip);
 }
 
-async function finishStoredTrip({ store, trip, finishedAt }) {
-  const finishedTrip = {
-    ...clone(trip),
-    status: "finished",
-    timestamps: {
-      ...trip.timestamps,
-      finishedAt,
-    },
-  };
+// Final persistence for a finished Trip (mutated in place, then returned as a
+// copy). It never rejects because of storage: the in-memory Trip is the best
+// available Comfort Report source, so a failure only adds a
+// `storage-persistence-failed` Confidence Marker. When the finished Trip could
+// not be saved, the stored active Trip is left in place so its last good copy
+// can still be recovered after a reload.
+async function persistFinishedTrip({ store, trip, nowMs = () => Date.now() }) {
+  const budget = holdTripToBudget(trip, nowMs);
 
-  await store.saveTrip(finishedTrip);
-  await store.clearActiveTrip();
-  return clone(finishedTrip);
+  if (!budget.withinBudget) {
+    addConfidenceMarker(trip, createStoragePersistenceFailedMarker({ startedAtMs: nowMs(), overBudget: true }));
+    return clone(trip);
+  }
+
+  const wasPersistent = store?.persistent !== false;
+
+  try {
+    await store.saveTrip(trip);
+  } catch {
+    addConfidenceMarker(trip, createStoragePersistenceFailedMarker({ startedAtMs: nowMs() }));
+    return clone(trip);
+  }
+
+  if (
+    wasPersistent &&
+    store?.persistent === false &&
+    addConfidenceMarker(trip, createStoragePersistenceFailedMarker({ startedAtMs: nowMs() }))
+  ) {
+    // Keep the memory copy (used by Trip Review saves) in step with the marker.
+    await Promise.resolve()
+      .then(() => store.saveTrip(trip))
+      .catch(() => {});
+  }
+
+  try {
+    await store.clearActiveTrip();
+  } catch {
+    // The finished Trip is saved; a leftover active copy only means recovery
+    // may offer it again, where it can be discarded.
+  }
+
+  return clone(trip);
+}
+
+// Trims Event Motion Detail to the active Trip budget and, when it did, adds
+// one `event-detail-reduced` marker (re-checking the budget with it included).
+function holdTripToBudget(trip, nowMs) {
+  const budget = enforceTripStorageBudget(trip);
+
+  if (
+    budget.reducedEventIds.length > 0 &&
+    addConfidenceMarker(trip, createEventDetailReducedMarker({ startedAtMs: nowMs() }))
+  ) {
+    return enforceTripStorageBudget(trip);
+  }
+
+  return budget;
+}
+
+// Adds a Confidence Marker unless the Trip already has one of that type.
+// Returns whether it was added.
+function addConfidenceMarker(trip, marker) {
+  trip.confidenceMarkers ??= [];
+
+  if (trip.confidenceMarkers.some((existing) => existing.type === marker.type)) {
+    return false;
+  }
+
+  trip.confidenceMarkers.push(marker);
+  return true;
 }
 
 function activeTripKey(keyPrefix) {

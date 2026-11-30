@@ -6,6 +6,7 @@ import { createRenderScheduler } from "./render-scheduler.js";
 import { createEpochClock } from "./sensor-normalization.js";
 import { createBrowserTripCapture } from "./trip-capture.js";
 import { createTripDatasetExportJson } from "./trip-export.js";
+import { createTripFinisher } from "./trip-finish.js";
 import {
   createLocalStorageTripStore,
   createResilientStorage,
@@ -39,6 +40,19 @@ let wakeLock = null;
 // only the recording status and panel class (see renderLive).
 const liveRenderScheduler = createRenderScheduler({ render: renderLive });
 let lastLiveStatusHtml = null;
+// Finish order lives in createTripFinisher: stop capture, finish in the
+// recorder (finalize, trim, final save), then release the wake lock.
+const tripFinisher = createTripFinisher({
+  stopCapture() {
+    capture?.stop();
+    capture = null;
+    liveRenderScheduler.cancel();
+    stopComfortSignalDecay();
+  },
+  finishTrip: () => recorder?.finishTrip() ?? null,
+  releaseWakeLock,
+  onError: (error) => console.error(error),
+});
 
 try {
   await refreshTripRecovery();
@@ -151,6 +165,12 @@ async function handleClick(control) {
 
   if (control.dataset.action === "primary" && shell.currentScreen.id === "recording") {
     control.disabled = true;
+
+    // A tap while finishing must not finish (or navigate) twice.
+    if (tripFinisher.isFinishing) {
+      return;
+    }
+
     await finishTrip();
     render();
     return;
@@ -246,19 +266,19 @@ async function startTrip() {
 }
 
 async function finishTrip() {
-  capture?.stop();
-  capture = null;
-  liveRenderScheduler.cancel();
-  stopComfortSignalDecay();
-  await releaseWakeLock();
+  // Resolves with the best available Trip even when the final save failed
+  // (it then carries a storage-persistence-failed Confidence Marker).
+  const finishedTrip = await tripFinisher.finish();
 
-  if (recorder) {
-    activeTrip = await recorder.finishTrip();
+  if (finishedTrip) {
+    activeTrip = finishedTrip;
   }
 
   recorder = null;
   comfortSignal = null;
-  await refreshTripRecovery();
+  // Recovery state is refreshed best-effort: it must not keep the Comfort
+  // Report from showing.
+  await refreshTripRecovery().catch((error) => console.error(error));
   shell.goToScreen("comfort-report");
 }
 

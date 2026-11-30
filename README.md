@@ -80,7 +80,7 @@ Suggested modules:
 - `permissions`: normalizes browser sensor and location permission behavior.
 - `wake-lock`: requests, releases, and reacquires screen wake lock when possible.
 - `calibration`: derives gravity, noise, initial orientation, confidence, and warnings.
-- `recorder`: coordinates trip state and persistence cadence: GPS samples and finalized Comfort Events are written promptly, the motion summary is checkpointed on a slow interval, and no-event motion readings never write by themselves.
+- `recorder`: coordinates trip state and persistence cadence: GPS samples and finalized Comfort Events are written promptly, the motion summary is checkpointed on a slow interval, and no-event motion readings never write by themselves. It also holds the active Trip to a 2 MB budget (`JSON.stringify(trip).length`, shown as "Storage: Tight" from about 1.5 MB) by reducing Event Motion Detail of the oldest Comfort Events first (`event-detail-reduced`); it never deletes Comfort Events or GPS samples for space, and records `storage-persistence-failed` when the Trip cannot be saved. Finishing stops capture, finalizes, trims, attempts the final save, and only then releases the wake lock; a failed save still shows the in-memory Comfort Report.
 - `persistence`: isolates IndexedDB or equivalent local storage behavior.
 - `analysis`: converts live motion and GPS readings into derived acceleration, jerk, Comfort Events with Event Motion Detail, and Confidence Markers.
 - `comfort-index`: turns Comfort Events and Confidence Markers into the Comfort Index and classifications.
