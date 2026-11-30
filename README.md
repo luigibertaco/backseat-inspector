@@ -53,6 +53,7 @@ The Comfort Report should separate Passenger Comfort from Driver Control. For ex
 - Best-effort screen wake lock support with visible status.
 - Compact local persistence during recording: full GPS samples, captured motion summaries, and Comfort Events, without a full raw motion stream.
 - Interrupted-trip recovery.
+- Stored Trips list on the start screen: open a finished Trip's Comfort Report again, or delete it (with an in-app confirmation). A short notice before Start says precise location is recorded and stays on the device unless exported.
 - Minimal Trip screen showing operational status only.
 - Ambient Comfort Signal for comfort peaks.
 - Post-trip Comfort Report with Raw View (captured Trip summaries and all detected Comfort Events before confidence weighting) and Trusted View.

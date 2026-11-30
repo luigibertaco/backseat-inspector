@@ -603,3 +603,134 @@ test("continuing an interrupted Trip keeps its stored calibration without calibr
   assert.deepEqual(trip.calibration, calibration);
   assert.ok(trip.confidenceMarkers.some((marker) => marker.type === "calibration-insufficient"));
 });
+
+function finishedStoredTrip(tripId, startedAt, finishedAt) {
+  return {
+    schemaVersion: "2",
+    tripId,
+    status: "finished",
+    timestamps: { startedAt, finishedAt },
+    streams: { gps: [] },
+    comfortEvents: [],
+    confidenceMarkers: [],
+  };
+}
+
+async function storeWithFinishedTrips() {
+  const store = createMemoryTripStore();
+
+  await store.saveTrip(finishedStoredTrip("trip-a", "2026-05-01T09:00:00.000Z", "2026-05-01T09:10:00.000Z"));
+  await store.saveTrip(finishedStoredTrip("trip-b", "2026-05-02T09:00:00.000Z", "2026-05-02T09:20:00.000Z"));
+  return store;
+}
+
+test("stored finished Trips are listed newest first after initialize and after a finish", async () => {
+  const harness = createHarness({ store: await storeWithFinishedTrips() });
+  const { session } = harness;
+
+  await session.initialize();
+  assert.deepEqual(session.state.storedTrips.map((trip) => trip.tripId), ["trip-b", "trip-a"]);
+  assert.deepEqual((await session.listStoredTrips()).map((trip) => trip.tripId), ["trip-b", "trip-a"]);
+
+  await session.start({ mountingMode: "fixed-mount" });
+  await session.finish();
+
+  assert.deepEqual(
+    session.state.storedTrips.map((trip) => trip.tripId),
+    ["trip-1", "trip-b", "trip-a"],
+    "the just-finished Trip joins the list",
+  );
+});
+
+test("opening a stored Trip loads it as the finished Trip and shows its Comfort Report", async () => {
+  const harness = createHarness({ store: await storeWithFinishedTrips() });
+  const { session } = harness;
+
+  await session.initialize();
+  const renders = harness.fullRenders;
+  await session.openStoredTrip("trip-a");
+
+  assert.equal(session.state.activeTrip.tripId, "trip-a");
+  assert.equal(session.hasFinishedTrip, true);
+  assert.equal(harness.screen, "comfort-report");
+  assert.ok(harness.fullRenders > renders);
+});
+
+test("opening a missing stored Trip reports an error and refreshes the list", async () => {
+  const store = await storeWithFinishedTrips();
+  const harness = createHarness({ store });
+  const { session } = harness;
+
+  await session.initialize();
+  await store.deleteTrip("trip-a");
+
+  await assert.rejects(session.openStoredTrip("trip-a"), /could not be opened/);
+  assert.equal(session.state.activeTrip, null);
+  assert.equal(harness.screen, "start");
+  assert.deepEqual(session.state.storedTrips.map((trip) => trip.tripId), ["trip-b"]);
+});
+
+test("deleting a stored Trip removes it from the store and the list", async () => {
+  const store = await storeWithFinishedTrips();
+  const harness = createHarness({ store });
+  const { session } = harness;
+
+  await session.initialize();
+  await session.deleteStoredTrip("trip-a");
+
+  assert.equal(await store.loadTrip("trip-a"), null);
+  assert.deepEqual(session.state.storedTrips.map((trip) => trip.tripId), ["trip-b"]);
+  assert.equal(harness.screen, "start");
+});
+
+test("deleting the open stored Trip clears it and returns to the start screen", async () => {
+  const store = await storeWithFinishedTrips();
+  const harness = createHarness({ store });
+  const { session } = harness;
+
+  await session.initialize();
+  await session.openStoredTrip("trip-b");
+  assert.equal(harness.screen, "comfort-report");
+
+  await session.deleteStoredTrip("trip-b");
+
+  assert.equal(session.state.activeTrip, null);
+  assert.equal(session.hasFinishedTrip, false);
+  assert.equal(harness.screen, "start");
+  assert.equal(await store.loadTrip("trip-b"), null);
+  assert.deepEqual(session.state.storedTrips.map((trip) => trip.tripId), ["trip-a"]);
+});
+
+test("the interrupted Trip is not listed and cannot be opened or deleted as a stored Trip", async () => {
+  const store = await storeWithInterruptedTrip();
+  // A leftover finished copy (for example, after the active copy failed to clear).
+  await store.saveTrip(finishedStoredTrip("trip-interrupted", "2026-05-19T09:00:00.000Z", "2026-05-19T09:05:00.000Z"));
+  const harness = createHarness({ store });
+  const { session } = harness;
+
+  await session.initialize();
+  assert.equal(session.state.recovery.hasInterruptedTrip, true);
+  assert.deepEqual(session.state.storedTrips, []);
+
+  await session.openStoredTrip("trip-interrupted");
+  assert.equal(session.state.activeTrip, null);
+
+  await session.deleteStoredTrip("trip-interrupted");
+  assert.ok(await store.loadTrip("trip-interrupted"));
+  assert.ok(await store.loadActiveTrip());
+});
+
+test("opening a stored Trip is ignored while a Trip is recording", async () => {
+  const harness = createHarness({ store: await storeWithFinishedTrips() });
+  const { session } = harness;
+
+  await session.initialize();
+  await session.start({ mountingMode: "fixed-mount" });
+  await session.openStoredTrip("trip-a");
+  await session.deleteStoredTrip("trip-1");
+
+  assert.equal(harness.screen, "recording");
+  assert.equal(session.state.activeTrip, null);
+  assert.equal(session.state.recordingStatus.status, "recording");
+  assert.ok(await harness.store.loadActiveTrip());
+});

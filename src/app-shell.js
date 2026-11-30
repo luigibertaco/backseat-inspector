@@ -47,6 +47,9 @@ export function createAppShell(initialScreenId = "start") {
   let currentScreen =
     findScreen(initialScreenId) ?? SCREENS[0];
   let currentMountingMode = MOUNTING_MODES[0];
+  // Two-step delete for Stored Trips: the Trip whose Delete was tapped once
+  // and now shows "Confirm delete" and "Cancel".
+  let pendingTripDeletionId = null;
 
   return {
     get currentScreen() {
@@ -55,11 +58,21 @@ export function createAppShell(initialScreenId = "start") {
     get currentMountingMode() {
       return currentMountingMode;
     },
+    get pendingTripDeletionId() {
+      return pendingTripDeletionId;
+    },
     screens: SCREENS,
     mountingModes: MOUNTING_MODES,
     goToScreen(screenId) {
       currentScreen = findScreen(screenId) ?? currentScreen;
+      pendingTripDeletionId = null;
       return currentScreen;
+    },
+    requestTripDeletion(tripId) {
+      pendingTripDeletionId = tripId ?? null;
+    },
+    cancelTripDeletion() {
+      pendingTripDeletionId = null;
     },
     selectMountingMode(mountingModeId) {
       currentMountingMode = findMountingMode(mountingModeId) ?? currentMountingMode;
@@ -101,9 +114,11 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
       ${calibrating ? "" : renderMountingModes(shell)}
       ${calibrating ? "" : renderPermissionDiagnostics(shell, permissionDiagnostics)}
       ${calibration ? "" : renderTripRecovery(shell, tripRecording?.recovery)}
+      ${calibration ? "" : renderStoredTrips(shell, tripRecording?.storedTrips)}
       ${renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock)}
       ${renderComfortReport(shell, tripRecording?.activeTrip)}
       ${renderScreenTabs(shell)}
+      ${renderLocationNotice(shell)}
       ${renderPrimaryAction(shell, calibration)}
     </section>
   `;
@@ -296,6 +311,88 @@ function renderTripRecovery(shell, recovery) {
       </div>
     </section>
   `;
+}
+
+export const LOCATION_NOTICE =
+  "Backseat Inspector records your precise location during a Trip. It stays on this device unless you export it.";
+
+function renderLocationNotice(shell) {
+  if (shell.currentScreen.id !== "start") {
+    return "";
+  }
+
+  return `<p class="location-notice">${escapeHtml(LOCATION_NOTICE)}</p>`;
+}
+
+// `storedTrips` are the store's lightweight summaries (see listTrips() in
+// trip-recorder.js), newest first. Delete takes two taps: the first turns the
+// row's actions into "Confirm delete" and "Cancel".
+function renderStoredTrips(shell, storedTrips) {
+  if (shell.currentScreen.id !== "start") {
+    return "";
+  }
+
+  const trips = Array.isArray(storedTrips) ? storedTrips : [];
+
+  if (trips.length === 0) {
+    return `
+    <section class="stored-trips" aria-label="Stored Trips">
+      <h2>Stored Trips</h2>
+      <p class="stored-trips-empty">No finished Trips are stored on this device yet.</p>
+    </section>
+  `;
+  }
+
+  return `
+    <section class="stored-trips" aria-label="Stored Trips">
+      <h2>Stored Trips</h2>
+      <ul class="stored-trip-list">
+        ${trips.map((trip) => renderStoredTrip(trip, shell.pendingTripDeletionId === trip.tripId)).join("")}
+      </ul>
+    </section>
+  `;
+}
+
+function renderStoredTrip(trip, confirmingDelete) {
+  const tripId = escapeHtml(trip.tripId);
+  const actions = confirmingDelete
+    ? `
+          <button type="button" class="stored-trip-confirm" data-stored-trip="confirm-delete" data-trip-id="${tripId}">Confirm delete</button>
+          <button type="button" data-stored-trip="cancel-delete" data-trip-id="${tripId}">Cancel</button>
+        `
+    : `
+          <button type="button" data-stored-trip="open" data-trip-id="${tripId}">Open</button>
+          <button type="button" data-stored-trip="delete" data-trip-id="${tripId}">Delete</button>
+        `;
+
+  return `
+      <li class="stored-trip">
+        <p class="stored-trip-summary">
+          <time datetime="${escapeHtml(trip.startedAt ?? "")}">${escapeHtml(formatTripStart(trip.startedAt))}</time>
+          · ${escapeHtml(formatDuration(trip.durationSeconds ?? 0))}
+          · ${escapeHtml(formatComfortEventCount(trip.comfortEventCount))}${trip.hasTripReview ? " · Reviewed" : ""}
+        </p>
+        <div class="stored-trip-actions">${actions}</div>
+      </li>
+  `;
+}
+
+// Local date and time as YYYY-MM-DD HH:MM; the raw value when unparseable.
+export function formatTripStart(startedAt) {
+  const date = new Date(startedAt);
+
+  if (typeof startedAt !== "string" || Number.isNaN(date.getTime())) {
+    return startedAt ? String(startedAt) : "Unknown start";
+  }
+
+  const pad = (value) => String(value).padStart(2, "0");
+
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function formatComfortEventCount(count) {
+  const value = Number.isInteger(count) ? count : 0;
+  return `${value} Comfort ${value === 1 ? "Event" : "Events"}`;
 }
 
 // `recordingStatus` is the recorder's cheap status view (see

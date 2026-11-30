@@ -100,6 +100,18 @@ const RECOVERY_COMMANDS = {
   discard: () => session.discardRecovered(),
 };
 
+// Delete takes two taps: "delete" only asks for confirmation (in-app, so it
+// works under the Content Security Policy and without window.confirm).
+const STORED_TRIP_COMMANDS = {
+  open: (tripId) => session.openStoredTrip(tripId),
+  delete: (tripId) => shell.requestTripDeletion(tripId),
+  "cancel-delete": () => shell.cancelTripDeletion(),
+  "confirm-delete": async (tripId) => {
+    shell.cancelTripDeletion();
+    await session.deleteStoredTrip(tripId);
+  },
+};
+
 async function handleClick(control) {
   if (control.dataset.action === "dismiss-notices") {
     session.dismissNotices();
@@ -122,6 +134,12 @@ async function handleClick(control) {
     control.disabled = true;
     await RECOVERY_COMMANDS[control.dataset.tripRecovery]?.();
     render();
+    return;
+  }
+
+  if (control.dataset.storedTrip) {
+    control.disabled = true;
+    await STORED_TRIP_COMMANDS[control.dataset.storedTrip]?.(control.dataset.tripId);
     return;
   }
 

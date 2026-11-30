@@ -529,6 +529,9 @@ export function createMemoryTripStore(initialTrip = null) {
     async deleteTrip(tripId) {
       trips.delete(tripId);
     },
+    async listTrips() {
+      return summarizeFinishedTrips(trips.values(), activeTrip?.tripId);
+    },
     async clearActiveTrip() {
       activeTrip = null;
     },
@@ -684,7 +687,88 @@ export function createLocalStorageTripStore(storage, keyPrefix = "backseat-inspe
     async deleteTrip(tripId) {
       storage.removeItem(tripKey(keyPrefix, tripId));
     },
+    // Lightweight summaries of the stored finished Trips, newest first. Each
+    // entry is parsed, summarized and dropped one at a time, so full Trips are
+    // not held in memory together. Unreadable or older-schema entries are
+    // skipped silently (opening one goes through loadTrip(), which discards
+    // it with a notice). The active Trip, and any finished copy of it, is
+    // left out so it cannot be opened or deleted from the list.
+    async listTrips() {
+      const finishedPrefix = tripKey(keyPrefix, "");
+      const activeTripId = parseJsonOrNull(storage.getItem(activeTripKey(keyPrefix)))?.tripId;
+      const summaries = [];
+
+      for (const key of storage.keys?.() ?? []) {
+        if (!key?.startsWith(finishedPrefix)) {
+          continue;
+        }
+
+        const summary = summarizeFinishedTrip(parseJsonOrNull(storage.getItem(key)));
+
+        if (summary && summary.tripId === key.slice(finishedPrefix.length) && summary.tripId !== activeTripId) {
+          summaries.push(summary);
+        }
+      }
+
+      return sortNewestFirst(summaries);
+    },
   };
+}
+
+// The fields the start screen lists for one finished schema "2" Trip, or null
+// when the value is not one.
+export function summarizeFinishedTrip(trip) {
+  if (
+    !trip ||
+    trip.schemaVersion !== TRIP_SCHEMA_VERSION ||
+    trip.status !== "finished" ||
+    typeof trip.tripId !== "string" ||
+    trip.tripId === ""
+  ) {
+    return null;
+  }
+
+  const startedAt = typeof trip.timestamps?.startedAt === "string" ? trip.timestamps.startedAt : null;
+  const finishedAt = typeof trip.timestamps?.finishedAt === "string" ? trip.timestamps.finishedAt : null;
+  const startedAtMs = Date.parse(startedAt);
+  const finishedAtMs = Date.parse(finishedAt);
+
+  return {
+    tripId: trip.tripId,
+    startedAt,
+    finishedAt,
+    durationSeconds:
+      Number.isFinite(startedAtMs) && Number.isFinite(finishedAtMs)
+        ? Math.max(0, Math.round((finishedAtMs - startedAtMs) / 1000))
+        : 0,
+    comfortEventCount: Array.isArray(trip.comfortEvents) ? trip.comfortEvents.length : 0,
+    hasTripReview: Boolean(trip.tripReview),
+  };
+}
+
+function summarizeFinishedTrips(trips, excludedTripId) {
+  const summaries = [];
+
+  for (const trip of trips) {
+    const summary = summarizeFinishedTrip(trip);
+
+    if (summary && summary.tripId !== excludedTripId) {
+      summaries.push(summary);
+    }
+  }
+
+  return sortNewestFirst(summaries);
+}
+
+function sortNewestFirst(summaries) {
+  const sortTime = (summary) => {
+    const ms = Date.parse(summary.startedAt ?? summary.finishedAt);
+    return Number.isFinite(ms) ? ms : -Infinity;
+  };
+
+  return summaries.sort(
+    (a, b) => sortTime(b) - sortTime(a) || (a.tripId < b.tripId ? -1 : a.tripId > b.tripId ? 1 : 0),
+  );
 }
 
 // Attaches a Trip Review to a finished Trip and attempts to save it.

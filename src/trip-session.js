@@ -13,6 +13,7 @@ import {
   createTripRecorder,
   recoverInterruptedTrip,
   saveTripReview as saveDefaultTripReview,
+  TRIP_SCHEMA_VERSION,
 } from "./trip-recorder.js";
 
 const NO_RECOVERY = Object.freeze({ hasInterruptedTrip: false, trip: null, actions: [], notices: [] });
@@ -81,6 +82,9 @@ export function createTripSession({
   // Bumped by each calibration run and by anything that supersedes it, so a
   // stale calibration result is ignored.
   let calibrationRun = 0;
+  // Summaries of stored finished Trips for the start screen (see
+  // store.listTrips()); refreshed after commands that change them.
+  let storedTrips = [];
 
   const liveRenderScheduler = createRenderScheduler({ ...schedulerOptions, render: () => renderLive() });
   // Finish order lives in createTripFinisher: stop capture, finish in the
@@ -107,6 +111,7 @@ export function createTripSession({
         comfortSignal: comfortSignal?.snapshot(),
         wakeLock: wakeLock?.snapshot(),
         calibration,
+        storedTrips,
         error,
         notices,
       };
@@ -125,6 +130,8 @@ export function createTripSession({
       } catch (caught) {
         reportActionError(caught);
       }
+
+      await refreshStoredTrips();
     },
     reportActionError,
     dismissNotices() {
@@ -209,6 +216,7 @@ export function createTripSession({
       stopComfortSignalDecay();
       await releaseWakeLock();
       await refreshTripRecovery();
+      await refreshStoredTrips();
       navigate("comfort-report");
       requestFullRender();
     },
@@ -227,6 +235,7 @@ export function createTripSession({
       stopComfortSignalDecay();
       await releaseWakeLock();
       await refreshTripRecovery();
+      await refreshStoredTrips();
       requestFullRender();
     },
     async finish() {
@@ -248,6 +257,7 @@ export function createTripSession({
       // Recovery state is refreshed best-effort: it must not keep the Comfort
       // Report from showing.
       await refreshTripRecovery().catch(onError);
+      await refreshStoredTrips();
       navigate("comfort-report");
       requestFullRender();
     },
@@ -263,9 +273,89 @@ export function createTripSession({
       // Saves from the in-memory finished Trip, so a Trip whose final save
       // failed can still be reviewed; a failed save keeps the review in memory.
       activeTrip = await saveReview({ store, trip: activeTrip, review });
+      await refreshStoredTrips();
+      requestFullRender();
+    },
+    /** Re-reads the stored finished Trip summaries (newest first). */
+    async listStoredTrips() {
+      await refreshStoredTrips({ rethrow: true });
+      return storedTrips;
+    },
+    /**
+     * Opens a stored finished Trip's Comfort Report. Ignored while a Trip is
+     * recording or calibrating, so the recording Trip is never replaced.
+     */
+    async openStoredTrip(tripId) {
+      if (recorder || calibration?.status === "calibrating" || isActiveTripId(tripId)) {
+        return;
+      }
+
+      error = null;
+      const trip = await store.loadTrip?.(tripId);
+      const storeNotices = store.consumeNotices?.() ?? [];
+
+      notices = [...new Set([...notices, ...storeNotices])];
+
+      if (!trip || trip.status !== "finished" || trip.schemaVersion !== TRIP_SCHEMA_VERSION) {
+        await refreshStoredTrips();
+
+        if (storeNotices.length === 0) {
+          throw new Error("That stored Trip could not be opened.");
+        }
+
+        requestFullRender();
+        return;
+      }
+
+      cancelCalibration();
+      activeTrip = trip;
+      navigate("comfort-report");
+      requestFullRender();
+    },
+    /**
+     * Deletes a stored finished Trip. Deleting the Trip whose Comfort Report
+     * is open clears it and returns to the start screen. The recording or
+     * interrupted Trip cannot be deleted this way (recovery owns it).
+     */
+    async deleteStoredTrip(tripId) {
+      if (!tripId || isActiveTripId(tripId)) {
+        return;
+      }
+
+      error = null;
+      await store.deleteTrip(tripId);
+
+      if (activeTrip?.tripId === tripId) {
+        activeTrip = null;
+        navigate("start");
+      }
+
+      await refreshStoredTrips();
       requestFullRender();
     },
   };
+
+  // The recording Trip or the interrupted Trip offered for recovery.
+  function isActiveTripId(tripId) {
+    return (
+      (recovery?.hasInterruptedTrip && recovery.trip?.tripId === tripId) ||
+      (recorder !== null && recorder.snapshot?.()?.tripId === tripId)
+    );
+  }
+
+  // Best effort unless `rethrow`: a listing failure must not block the
+  // command that changed the stored Trips.
+  async function refreshStoredTrips({ rethrow = false } = {}) {
+    try {
+      storedTrips = (await store.listTrips?.()) ?? [];
+    } catch (caught) {
+      onError(caught);
+
+      if (rethrow) {
+        throw caught;
+      }
+    }
+  }
 
   function reportActionError(caught) {
     onError(caught);

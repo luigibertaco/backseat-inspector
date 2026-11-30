@@ -967,3 +967,101 @@ test("a Trip started without calibration stores null calibration and no markers"
   assert.equal(trip.calibration, null);
   assert.deepEqual(trip.confidenceMarkers, []);
 });
+
+function storedFinishedTrip(tripId, startedAt, finishedAt, extra = {}) {
+  return {
+    schemaVersion: TRIP_SCHEMA_VERSION,
+    tripId,
+    status: "finished",
+    timestamps: { startedAt, finishedAt },
+    streams: { gps: [gpsSample(1), gpsSample(2)] },
+    comfortEvents: [],
+    confidenceMarkers: [],
+    ...extra,
+  };
+}
+
+test("listTrips returns lightweight summaries of finished schema 2 Trips, newest first", async () => {
+  const storage = createFakeStorage();
+  const store = createLocalStorageTripStore(storage);
+
+  await store.saveTrip(storedFinishedTrip("trip-old", "2026-05-01T09:00:00.000Z", "2026-05-01T09:10:30.000Z"));
+  await store.saveTrip(
+    storedFinishedTrip("trip-new", "2026-05-03T09:00:00.000Z", "2026-05-03T09:00:45.400Z", {
+      comfortEvents: [{ eventId: "trip-new-ce-1" }, { eventId: "trip-new-ce-2" }],
+      tripReview: { tripId: "trip-new" },
+    }),
+  );
+  await store.saveTrip(storedFinishedTrip("trip-mid", "2026-05-02T09:00:00.000Z", "2026-05-02T09:30:00.000Z"));
+  storage.setItem("backseat-inspector.device-id", "device-1");
+
+  const trips = await store.listTrips();
+
+  assert.deepEqual(
+    trips.map((trip) => trip.tripId),
+    ["trip-new", "trip-mid", "trip-old"],
+  );
+  assert.deepEqual(trips[0], {
+    tripId: "trip-new",
+    startedAt: "2026-05-03T09:00:00.000Z",
+    finishedAt: "2026-05-03T09:00:45.400Z",
+    durationSeconds: 45,
+    comfortEventCount: 2,
+    hasTripReview: true,
+  });
+  assert.equal(trips[2].durationSeconds, 630);
+  assert.equal(trips[2].hasTripReview, false);
+  assert.equal("streams" in trips[0], false, "summaries carry no GPS samples");
+});
+
+test("listTrips skips corrupt, older-schema and unfinished entries silently and leaves them stored", async () => {
+  const storage = createFakeStorage();
+  const store = createLocalStorageTripStore(storage);
+
+  await store.saveTrip(storedFinishedTrip("trip-good", "2026-05-01T09:00:00.000Z", "2026-05-01T09:10:00.000Z"));
+  storage.setItem("backseat-inspector.trip.finished.trip-corrupt", "{not json");
+  storage.setItem("backseat-inspector.trip.finished.trip-array", "[1,2]");
+  storage.setItem(
+    "backseat-inspector.trip.finished.trip-v1",
+    JSON.stringify({ ...storedFinishedTrip("trip-v1", "2026-05-02T09:00:00.000Z", "2026-05-02T09:10:00.000Z"), schemaVersion: "1" }),
+  );
+  storage.setItem(
+    "backseat-inspector.trip.finished.trip-recording",
+    JSON.stringify({ ...storedFinishedTrip("trip-recording", "2026-05-02T09:00:00.000Z"), status: "recording" }),
+  );
+
+  const trips = await store.listTrips();
+
+  assert.deepEqual(trips.map((trip) => trip.tripId), ["trip-good"]);
+  assert.deepEqual(store.consumeNotices(), [], "listing raises no notices");
+  assert.equal(storage.getItem("backseat-inspector.trip.finished.trip-corrupt"), "{not json");
+});
+
+test("listTrips leaves out the active Trip, including a leftover finished copy of it", async () => {
+  const storage = createFakeStorage();
+  const store = createLocalStorageTripStore(storage);
+
+  await store.saveActiveTrip({
+    ...storedFinishedTrip("trip-active", "2026-05-04T09:00:00.000Z"),
+    status: "recording",
+  });
+  await store.saveTrip(storedFinishedTrip("trip-active", "2026-05-04T09:00:00.000Z", "2026-05-04T09:20:00.000Z"));
+  await store.saveTrip(storedFinishedTrip("trip-done", "2026-05-01T09:00:00.000Z", "2026-05-01T09:10:00.000Z"));
+
+  assert.deepEqual((await store.listTrips()).map((trip) => trip.tripId), ["trip-done"]);
+
+  const memoryStore = createMemoryTripStore();
+  await memoryStore.saveActiveTrip({ ...storedFinishedTrip("trip-active", "2026-05-04T09:00:00.000Z"), status: "recording" });
+  await memoryStore.saveTrip(storedFinishedTrip("trip-done", "2026-05-01T09:00:00.000Z", "2026-05-01T09:10:00.000Z"));
+  await memoryStore.saveTrip(storedFinishedTrip("trip-later", "2026-05-02T09:00:00.000Z", "2026-05-02T09:10:00.000Z"));
+
+  assert.deepEqual((await memoryStore.listTrips()).map((trip) => trip.tripId), ["trip-later", "trip-done"]);
+});
+
+test("listTrips works on storage that fell back to memory", async () => {
+  const store = createLocalStorageTripStore(createResilientStorage(() => null));
+
+  await store.saveTrip(storedFinishedTrip("trip-memory", "2026-05-01T09:00:00.000Z", "2026-05-01T09:01:00.000Z"));
+
+  assert.deepEqual((await store.listTrips()).map((trip) => trip.tripId), ["trip-memory"]);
+});

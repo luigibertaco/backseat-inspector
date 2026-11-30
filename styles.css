@@ -295,7 +295,8 @@ h1 {
 }
 
 .calibration,
-.trip-recovery {
+.trip-recovery,
+.stored-trips {
   display: grid;
   gap: 12px;
   padding: 14px;
@@ -308,12 +309,15 @@ h1 {
 .calibration p,
 .calibration-warnings,
 .trip-recovery h2,
-.trip-recovery p {
+.trip-recovery p,
+.stored-trips h2,
+.stored-trips p {
   margin: 0;
 }
 
 .calibration h2,
-.trip-recovery h2 {
+.trip-recovery h2,
+.stored-trips h2 {
   font-size: 1rem;
 }
 
@@ -323,20 +327,24 @@ h1 {
 }
 
 .calibration p,
-.trip-recovery p {
+.trip-recovery p,
+.stored-trips p,
+.location-notice {
   color: #46524c;
   font-size: 0.9rem;
 }
 
 .calibration-actions,
-.recovery-actions {
+.recovery-actions,
+.stored-trip-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
 
 .calibration-actions button,
-.recovery-actions button {
+.recovery-actions button,
+.stored-trip-actions button {
   min-height: 40px;
   padding: 0 12px;
   border: 1px solid #c9d4ca;
@@ -344,6 +352,35 @@ h1 {
   background: #ffffff;
   color: #344139;
   cursor: pointer;
+}
+
+.stored-trip-list {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stored-trip {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #e3e9e4;
+}
+
+.stored-trip:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.stored-trip-actions .stored-trip-confirm {
+  border-color: #b9897f;
+  color: #7a3b2e;
+}
+
+.location-notice {
+  margin: 0;
 }
 
 .screen-tab,

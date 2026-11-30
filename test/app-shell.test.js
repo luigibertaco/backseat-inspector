@@ -2,7 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-import { createAppShell, formatActionError, renderAppShell, renderRecordingLiveView } from "../src/app-shell.js";
+import {
+  LOCATION_NOTICE,
+  createAppShell,
+  formatActionError,
+  formatTripStart,
+  renderAppShell,
+  renderRecordingLiveView,
+} from "../src/app-shell.js";
 import { compactTripFromMotionFixture } from "./support/compact-trip.js";
 import { heldMotion } from "./support/motion-fixtures.js";
 
@@ -694,4 +701,128 @@ test("calibration state is not shown off the start screen", () => {
 
   assert.doesNotMatch(html, /aria-label="Calibration"/);
   assert.match(html, /data-action="primary">Review Report/);
+});
+
+const STORED_TRIPS = [
+  {
+    tripId: "trip-new",
+    startedAt: "2026-05-03T09:00:00.000Z",
+    finishedAt: "2026-05-03T09:12:05.000Z",
+    durationSeconds: 725,
+    comfortEventCount: 1,
+    hasTripReview: true,
+  },
+  {
+    tripId: "trip-old",
+    startedAt: "2026-05-01T09:00:00.000Z",
+    finishedAt: "2026-05-01T09:00:40.000Z",
+    durationSeconds: 40,
+    comfortEventCount: 3,
+    hasTripReview: false,
+  },
+];
+
+test("start screen lists stored Trips with start time, duration, event count, Open and Delete", () => {
+  const html = renderAppShell(createAppShell(), null, { storedTrips: STORED_TRIPS });
+
+  assert.match(html, /aria-label="Stored Trips"/);
+  assert.match(html, /<h2>Stored Trips<\/h2>/);
+  assert.match(html, new RegExp(`<time datetime="2026-05-03T09:00:00.000Z">${formatTripStart("2026-05-03T09:00:00.000Z")}</time>`));
+  assert.match(html, /12 min 5 sec/);
+  assert.match(html, /1 Comfort Event · Reviewed/);
+  assert.match(html, /0 min 40 sec/);
+  assert.match(html, /3 Comfort Events/);
+  assert.match(html, /data-stored-trip="open" data-trip-id="trip-new">Open</);
+  assert.match(html, /data-stored-trip="delete" data-trip-id="trip-old">Delete</);
+  assert.doesNotMatch(html, /Confirm delete/);
+  assert.ok(html.indexOf("trip-new") < html.indexOf("trip-old"), "keeps the given newest-first order");
+});
+
+test("stored Trips appear below interrupted Trip recovery and only on the start screen", () => {
+  const recovery = {
+    hasInterruptedTrip: true,
+    trip: { timestamps: { startedAt: "2026-05-19T09:00:00.000Z" } },
+    actions: ["continue", "finish", "discard"],
+  };
+  const html = renderAppShell(createAppShell(), null, { recovery, storedTrips: STORED_TRIPS });
+
+  assert.ok(html.indexOf('aria-label="Interrupted Trip"') < html.indexOf('aria-label="Stored Trips"'));
+  assert.doesNotMatch(renderAppShell(createAppShell("comfort-report"), null, { storedTrips: STORED_TRIPS }), /Stored Trips/);
+  assert.doesNotMatch(
+    renderAppShell(createAppShell(), null, { storedTrips: STORED_TRIPS, calibration: { status: "calibrating" } }),
+    /Stored Trips/,
+  );
+});
+
+test("Delete asks for confirmation in the row before a stored Trip is deleted", () => {
+  const shell = createAppShell();
+
+  shell.requestTripDeletion("trip-old");
+  const html = renderAppShell(shell, null, { storedTrips: STORED_TRIPS });
+
+  assert.equal(shell.pendingTripDeletionId, "trip-old");
+  assert.match(html, /data-stored-trip="confirm-delete" data-trip-id="trip-old">Confirm delete</);
+  assert.match(html, /data-stored-trip="cancel-delete" data-trip-id="trip-old">Cancel</);
+  assert.doesNotMatch(html, /data-stored-trip="open" data-trip-id="trip-old"/);
+  assert.match(html, /data-stored-trip="delete" data-trip-id="trip-new">Delete</, "other rows are unchanged");
+  assert.equal((html.match(/Confirm delete/g) ?? []).length, 1);
+
+  shell.cancelTripDeletion();
+  assert.doesNotMatch(renderAppShell(shell, null, { storedTrips: STORED_TRIPS }), /Confirm delete/);
+
+  shell.requestTripDeletion("trip-new");
+  shell.goToScreen("start");
+  assert.equal(shell.pendingTripDeletionId, null, "navigating clears a pending delete");
+});
+
+test("stored Trip values are escaped in text and attributes", () => {
+  const html = renderAppShell(createAppShell(), null, {
+    storedTrips: [
+      {
+        tripId: '"><img src=x onerror=alert(1)>',
+        startedAt: "<script>alert(1)</script>",
+        finishedAt: null,
+        durationSeconds: 0,
+        comfortEventCount: 0,
+        hasTripReview: false,
+      },
+    ],
+  });
+
+  assert.doesNotMatch(html, /<img src=x/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /data-trip-id="&quot;&gt;&lt;img src=x onerror=alert\(1\)&gt;"/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});
+
+test("start screen shows a calm empty state when no finished Trips are stored", () => {
+  const html = renderAppShell(createAppShell(), null, { storedTrips: [] });
+
+  assert.match(html, /<h2>Stored Trips<\/h2>/);
+  assert.match(html, /No finished Trips are stored on this device yet\./);
+  assert.doesNotMatch(html, /data-stored-trip=/);
+});
+
+test("start screen tells the user precise location is recorded and stays on the device before Start", () => {
+  const html = renderAppShell(createAppShell());
+
+  assert.equal(
+    LOCATION_NOTICE,
+    "Backseat Inspector records your precise location during a Trip. It stays on this device unless you export it.",
+  );
+  assert.match(html, /class="location-notice">Backseat Inspector records your precise location during a Trip\. It stays on this device unless you export it\.</);
+  assert.ok(html.indexOf("location-notice") < html.indexOf('data-action="primary"'), "the notice comes before Start Trip");
+  assert.doesNotMatch(renderAppShell(createAppShell("recording")), /location-notice/);
+});
+
+test("stored Trip start times are formatted as local date and time", () => {
+  const date = new Date("2026-05-03T09:07:00.000Z");
+  const pad = (value) => String(value).padStart(2, "0");
+
+  assert.equal(
+    formatTripStart("2026-05-03T09:07:00.000Z"),
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`,
+  );
+  assert.equal(formatTripStart("not a date"), "not a date");
+  assert.equal(formatTripStart(null), "Unknown start");
 });
