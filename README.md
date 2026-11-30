@@ -98,6 +98,15 @@ Before sharing any exported data, review it carefully. Future public sample fixt
 
 The app should make this clear in the UI whenever location recording or export is involved.
 
+## Comfort Index Model
+
+The Comfort Index is experimental and versioned (`comfort-index-v2`, in `COMFORT_INDEX_MODEL` in `src/comfort-report.js`). Report views carry the version in `passengerComfort.comfortIndex.version`, and Trip exports carry it as `comfortIndexVersion`.
+
+- Each Comfort Event's impact is its type's base weight × severity × influence. Severity is the event's peak divided by its detection threshold, clamped to 1–2×. Influence is 1 in the Raw View and the event's `trustedInfluence` in the Trusted View.
+- Impact is normalised by recorded time: Trip duration minus recording gaps, with a 5-minute floor so very short Trips are not over-penalised. `rate` is impact per 10 recorded minutes.
+- Comfort Index = `round(100 × exp(−0.01 × rate))`, so the same event rate gives a similar index on a short or a long Trip. Classification bands: Smooth ≥ 90, Mostly comfortable ≥ 75, Mixed comfort ≥ 55, otherwise Uncomfortable.
+- Trusted View: a Confidence Marker with both `startedAtMs` and `endedAtMs` reduces only the Comfort Events that overlap that range; a marker without `endedAtMs` applies to the whole Trip. Each event takes the lowest multiplier of the markers that apply to it (low 0.9, medium 0.7, high 0.45). Markers with `affectsEventInfluence: false` (lost GPS, storage, recording gaps) never reduce influence.
+
 ## Testing Strategy
 
 The first implementation should establish tests around externally visible behavior rather than private implementation details.

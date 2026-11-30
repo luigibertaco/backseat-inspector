@@ -420,6 +420,10 @@ function renderComfortReportView(view) {
             <dd>${escapeHtml(view.passengerComfort.comfortIndex.classification)}</dd>
           </div>
           <div class="diagnostic">
+            <dt>Index version</dt>
+            <dd>${escapeHtml(view.passengerComfort.comfortIndex.version)}</dd>
+          </div>
+          <div class="diagnostic">
             <dt>Comfort Events</dt>
             <dd>${escapeHtml(view.passengerComfort.eventCount)}</dd>
           </div>

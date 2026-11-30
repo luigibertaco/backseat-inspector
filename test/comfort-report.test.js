@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createComfortReport } from "../src/comfort-report.js";
+import { COMFORT_INDEX_MODEL, createComfortReport } from "../src/comfort-report.js";
+import { createTripDatasetExport } from "../src/trip-export.js";
+import { createRecordingGapMarker } from "../src/recording-gap.js";
 import {
   createEventDetailReducedMarker,
   createStoragePersistenceFailedMarker,
@@ -145,13 +147,15 @@ test("Comfort Index is experimental and changes classification when Confidence M
   const report = createComfortReport(tripWithEventsAndConfidenceMarkers());
 
   assert.equal(report.rawView.passengerComfort.comfortIndex.experimental, true);
-  assert.equal(report.rawView.passengerComfort.comfortIndex.score, 64);
-  assert.equal(report.rawView.passengerComfort.comfortIndex.classification, "Mixed comfort");
-  assert.equal(report.trustedView.passengerComfort.comfortIndex.score, 84);
-  assert.equal(
-    report.trustedView.passengerComfort.comfortIndex.classification,
-    "Mostly comfortable",
-  );
+  // Comfort Index v2: the 4-second fixture is scored over the 5-minute floor.
+  // Hard braking 12 × (3.2 / 2.7) + rough road 24 × (2.1 / 1.5) = 47.8 impact,
+  // 95.6 per 10 minutes → 100 × exp(−0.956) = 38. The Trusted View applies the
+  // high moved-phone multiplier (0.45) to both events → 43.0 → 65.
+  assert.equal(report.rawView.passengerComfort.comfortIndex.version, "comfort-index-v2");
+  assert.equal(report.rawView.passengerComfort.comfortIndex.score, 38);
+  assert.equal(report.rawView.passengerComfort.comfortIndex.classification, "Uncomfortable");
+  assert.equal(report.trustedView.passengerComfort.comfortIndex.score, 65);
+  assert.equal(report.trustedView.passengerComfort.comfortIndex.classification, "Mixed comfort");
 });
 
 test("a gps-unavailable Confidence Marker is listed but does not reduce Trusted View event influence", () => {
@@ -218,7 +222,8 @@ test("calibration markers still reduce Trusted View influence alongside a gps-un
 
   assert.equal(report.trustedView.confidenceAdjustment.markerCount, 2);
   assert.equal(report.trustedView.confidenceAdjustment.eventImpactMultiplier, 0.45);
-  assert.equal(report.trustedView.passengerComfort.comfortIndex.score, 84);
+  // Same Trusted View score as without the gps-unavailable marker (see above).
+  assert.equal(report.trustedView.passengerComfort.comfortIndex.score, 65);
 });
 
 test("Comfort Report separates Passenger Comfort from Driver Control", () => {
@@ -338,4 +343,194 @@ test("Comfort Report for a compact no-event Trip shows captured summaries and no
   assert.equal(report.rawView.capturedData.eventSamplesKept, 0);
   assert.equal(report.rawView.passengerComfort.comfortIndex.score, 100);
   assert.doesNotMatch(report.rawView.confidenceAdjustment.explanation, /raw/i);
+});
+
+// --- Comfort Index v2 and time-scoped Trusted View (#42) ---
+
+const TRIP_START_MS = Date.parse("2026-05-19T10:00:00.000Z");
+
+function storedTrip({ minutes, comfortEvents = [], confidenceMarkers = [] }) {
+  return {
+    schemaVersion: "2",
+    tripId: `trip-${minutes}`,
+    status: "finished",
+    timestamps: {
+      startedAt: new Date(TRIP_START_MS).toISOString(),
+      finishedAt: new Date(TRIP_START_MS + minutes * 60_000).toISOString(),
+    },
+    streams: { gps: [] },
+    motionSummary: { observedCount: 0, retainedEventSampleCount: 0 },
+    comfortEvents,
+    confidenceMarkers,
+  };
+}
+
+function braking(atMinute, peak = 3, index = 0) {
+  const startedAtMs = TRIP_START_MS + atMinute * 60_000;
+  return {
+    eventId: `braking-${atMinute}-${index}`,
+    type: "hard-braking",
+    startedAtMs,
+    endedAtMs: startedAtMs + 800,
+    metrics: { axis: "longitudinal", peakAbsMetersPerSecondSquared: peak },
+  };
+}
+
+function rawIndex(trip) {
+  return createComfortReport(trip).rawView.passengerComfort.comfortIndex;
+}
+
+test("Comfort Index model constants are frozen and versioned", () => {
+  assert.equal(COMFORT_INDEX_MODEL.version, "comfort-index-v2");
+  assert.ok(Object.isFrozen(COMFORT_INDEX_MODEL));
+  assert.ok(Object.isFrozen(COMFORT_INDEX_MODEL.baseWeights));
+  assert.equal(COMFORT_INDEX_MODEL.minimumMinutes, 5);
+});
+
+test("the same event rate over a 10-minute and a 60-minute Trip gives a similar Comfort Index", () => {
+  // Two hard brakings every 10 minutes.
+  const short = storedTrip({ minutes: 10, comfortEvents: [braking(2), braking(7)] });
+  const long = storedTrip({
+    minutes: 60,
+    comfortEvents: Array.from({ length: 12 }, (_, index) => braking(2 + index * 5, 3, index)),
+  });
+  const shortIndex = rawIndex(short);
+  const longIndex = rawIndex(long);
+
+  assert.ok(Math.abs(shortIndex.score - longIndex.score) <= 3, `${shortIndex.score} vs ${longIndex.score}`);
+  assert.ok(longIndex.score > 50, "a long Trip no longer drifts to 0");
+  assert.equal(shortIndex.recordedMinutes, 10);
+  assert.equal(longIndex.recordedMinutes, 60);
+});
+
+test("more severe peaks lower the Comfort Index, capped at twice the threshold", () => {
+  const mild = rawIndex(storedTrip({ minutes: 10, comfortEvents: [braking(2, 2.8)] }));
+  const severe = rawIndex(storedTrip({ minutes: 10, comfortEvents: [braking(2, 5.0)] }));
+  const capped = rawIndex(storedTrip({ minutes: 10, comfortEvents: [braking(2, 5.4)] }));
+  const beyondCap = rawIndex(storedTrip({ minutes: 10, comfortEvents: [braking(2, 9)] }));
+
+  assert.ok(severe.score < mild.score, `${severe.score} < ${mild.score}`);
+  assert.equal(capped.impactPer10Minutes, 24);
+  assert.deepEqual(beyondCap, capped);
+});
+
+test("a very short Trip is scored over the minimum recorded minutes", () => {
+  const veryShort = storedTrip({ minutes: 0.5, comfortEvents: [braking(0.1)] });
+  const fiveMinutes = storedTrip({ minutes: 5, comfortEvents: [braking(0.1)] });
+
+  assert.equal(rawIndex(veryShort).recordedMinutes, 5);
+  assert.deepEqual(rawIndex(veryShort), rawIndex(fiveMinutes));
+  assert.ok(rawIndex(veryShort).score > 0);
+});
+
+test("recording gaps are left out of the recorded minutes but never reduce event influence", () => {
+  const gap = createRecordingGapMarker({
+    startedAtMs: TRIP_START_MS + 10 * 60_000,
+    endedAtMs: TRIP_START_MS + 40 * 60_000,
+  });
+  const withGap = createComfortReport(
+    storedTrip({ minutes: 60, comfortEvents: [braking(5), braking(45)], confidenceMarkers: [gap] }),
+  );
+  const thirtyMinutes = createComfortReport(storedTrip({ minutes: 30, comfortEvents: [braking(5), braking(25)] }));
+
+  assert.equal(withGap.rawView.passengerComfort.comfortIndex.recordedMinutes, 30);
+  assert.equal(withGap.rawView.passengerComfort.comfortIndex.score, thirtyMinutes.rawView.passengerComfort.comfortIndex.score);
+  assert.deepEqual(
+    withGap.trustedView.comfortEvents.map((event) => event.trustedInfluence),
+    [1, 1],
+  );
+  assert.equal(withGap.trustedView.confidenceAdjustment.eventImpactMultiplier, 1);
+});
+
+test("a time-ranged Confidence Marker reduces only the Comfort Event it overlaps", () => {
+  const first = braking(2);
+  const second = braking(8);
+  const marker = {
+    type: "unstable-phone",
+    severity: "high",
+    reason: "The phone moved for a while.",
+    startedAtMs: first.startedAtMs - 1_000,
+    endedAtMs: first.endedAtMs + 1_000,
+  };
+  const report = createComfortReport(
+    storedTrip({ minutes: 10, comfortEvents: [first, second], confidenceMarkers: [marker] }),
+  );
+
+  assert.deepEqual(
+    report.trustedView.comfortEvents.map((event) => [event.eventId, event.trustedInfluence]),
+    [
+      [first.eventId, 0.45],
+      [second.eventId, 1],
+    ],
+  );
+  assert.equal("trustedInfluence" in report.rawView.comfortEvents[0], false);
+  assert.equal(report.trustedView.confidenceAdjustment.eventImpactMultiplier, 0.45);
+  assert.equal(report.trustedView.confidenceAdjustment.averageEventMultiplier, 0.725);
+  assert.equal(report.trustedView.confidenceAdjustment.reducedEventCount, 1);
+  assert.match(report.trustedView.confidenceAdjustment.explanation, /1 of 2 Comfort Events/);
+
+  // Trusted impact: 12 × (3 / 2.7) × (0.45 + 1) = 19.33 per 10 minutes.
+  const trusted = report.trustedView.passengerComfort.comfortIndex;
+  const raw = report.rawView.passengerComfort.comfortIndex;
+  assert.equal(trusted.impactPer10Minutes, 19.33);
+  assert.ok(trusted.score > raw.score);
+
+  const touchingOnlyEdge = createComfortReport(
+    storedTrip({
+      minutes: 10,
+      comfortEvents: [first, second],
+      confidenceMarkers: [{ ...marker, startedAtMs: second.endedAtMs + 1, endedAtMs: second.endedAtMs + 60_000 }],
+    }),
+  );
+  assert.equal(touchingOnlyEdge.trustedView.confidenceAdjustment.eventImpactMultiplier, 1);
+});
+
+test("a Confidence Marker without an end time reduces every Comfort Event", () => {
+  const report = createComfortReport(
+    storedTrip({
+      minutes: 10,
+      comfortEvents: [braking(2), braking(8)],
+      confidenceMarkers: [
+        { type: "vehicle-frame-estimated", severity: "medium", startedAtMs: TRIP_START_MS + 9 * 60_000 },
+      ],
+    }),
+  );
+
+  assert.deepEqual(report.trustedView.comfortEvents.map((event) => event.trustedInfluence), [0.7, 0.7]);
+  assert.equal(report.trustedView.confidenceAdjustment.averageEventMultiplier, 0.7);
+  assert.equal(report.trustedView.confidenceAdjustment.reducedEventCount, 2);
+});
+
+test("markers with affectsEventInfluence false never reduce influence, with or without a range", () => {
+  const first = braking(2);
+  const report = createComfortReport(
+    storedTrip({
+      minutes: 10,
+      comfortEvents: [first, braking(8)],
+      confidenceMarkers: [
+        { type: "gps-unavailable", severity: "medium", affectsEventInfluence: false },
+        {
+          type: "event-detail-reduced",
+          severity: "high",
+          affectsEventInfluence: false,
+          startedAtMs: first.startedAtMs,
+          endedAtMs: first.endedAtMs,
+        },
+      ],
+    }),
+  );
+
+  assert.deepEqual(report.trustedView.comfortEvents.map((event) => event.trustedInfluence), [1, 1]);
+  assert.deepEqual(report.trustedView.passengerComfort.comfortIndex, report.rawView.passengerComfort.comfortIndex);
+});
+
+test("the Comfort Index version is in the report views and the Trip export", () => {
+  const trip = storedTrip({ minutes: 10, comfortEvents: [braking(2)] });
+  const report = createComfortReport(trip);
+  const exported = createTripDatasetExport(trip);
+
+  assert.equal(report.rawView.passengerComfort.comfortIndex.version, "comfort-index-v2");
+  assert.equal(report.trustedView.passengerComfort.comfortIndex.version, "comfort-index-v2");
+  assert.equal(exported.comfortIndexVersion, "comfort-index-v2");
+  assert.equal(exported.comfortReport.trustedView.passengerComfort.comfortIndex.version, "comfort-index-v2");
 });

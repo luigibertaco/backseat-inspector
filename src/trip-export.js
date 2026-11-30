@@ -1,5 +1,5 @@
 import { COMFORT_EVENT_ALGORITHM } from "./comfort-events.js";
-import { createComfortReport } from "./comfort-report.js";
+import { COMFORT_INDEX_MODEL, createComfortReport } from "./comfort-report.js";
 import { createMotionSummary } from "./motion-summary.js";
 import { TRIP_SCHEMA_VERSION } from "./trip-recorder.js";
 
@@ -13,6 +13,8 @@ export function createTripDatasetExport(trip, { algorithmVersion = COMFORT_EVENT
   return {
     schemaVersion: trip.schemaVersion ?? TRIP_SCHEMA_VERSION,
     algorithmVersion,
+    // Comfort Index model the export's Comfort Report was scored with.
+    comfortIndexVersion: COMFORT_INDEX_MODEL.version,
     tripId: trip.tripId ?? null,
     deviceId: trip.deviceId ?? null,
     status: trip.status,

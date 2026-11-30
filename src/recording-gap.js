@@ -37,9 +37,11 @@ export function findLastRecordedTimeMs(trip) {
  *
  * Trusted View rule: `affectsEventInfluence: false`. A gap means there is no
  * data for that time range, not that data recorded before or after it is less
- * trustworthy, so Comfort Events keep full influence. Time-scoped weighting
- * (#42) may revisit this. Severity is medium because Comfort Events during the
- * gap were missed.
+ * trustworthy, so Comfort Events keep full influence. Time-scoped Trusted
+ * View weighting (#42) keeps this: even with its time range, a gap has no data
+ * inside it to weight. Instead the Comfort Index leaves gap time out of the
+ * recorded minutes it normalises event impact by. Severity is medium because
+ * Comfort Events during the gap were missed.
  */
 export function createRecordingGapMarker({ startedAtMs = null, endedAtMs }) {
   const durationMs =

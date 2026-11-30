@@ -295,7 +295,11 @@ test("a recording gap does not change the Trusted View and its reason renders es
   const gap = createRecordingGapMarker({ startedAtMs: T0 + 90_000, endedAtMs: T0 + 90_000 + 3 * 60_000 });
   const withGap = createComfortReport({ ...trip, confidenceMarkers: [gap] });
 
-  assert.deepEqual(withGap.trustedView.comfortIndex, withoutGap.trustedView.comfortIndex);
+  // Gaps never weight Comfort Events: the Trusted View matches the Raw View.
+  // (They only shorten the recorded minutes the Comfort Index is scored over.)
+  assert.deepEqual(withGap.trustedView.passengerComfort.comfortIndex, withGap.rawView.passengerComfort.comfortIndex);
+  assert.equal(withoutGap.rawView.passengerComfort.comfortIndex.score, 100);
+  assert.equal(withGap.rawView.passengerComfort.comfortIndex.score, 100);
   assert.equal(withGap.trustedView.confidenceAdjustment.eventImpactMultiplier, 1);
   assert.equal(withGap.confidenceMarkers.length, 1);
 

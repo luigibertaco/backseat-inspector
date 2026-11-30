@@ -309,10 +309,14 @@ test("Comfort Report screen separates Raw View, Trusted View, Passenger Comfort,
   assert.doesNotMatch(html, /raw Trip data|raw motion stream/i);
   assert.match(html, /Trusted View/);
   assert.match(html, /Experimental Comfort Index/);
-  assert.match(html, /64/);
-  assert.match(html, /Mixed comfort/);
-  assert.match(html, /84/);
-  assert.match(html, /Mostly comfortable/);
+  // Comfort Index v2: a 4-second Trip is scored over the 5-minute floor, so a
+  // hard braking (3.2 / 2.7 → 1.19×) and a rough-road segment (2.1 / 1.5 →
+  // 1.4×) give impact 95.6 per 10 minutes: Raw 38, Trusted (× 0.45) 65.
+  assert.match(html, /<dt>Experimental Comfort Index<\/dt>\s*<dd>38<\/dd>/);
+  assert.match(html, /<dt>Classification<\/dt>\s*<dd>Uncomfortable<\/dd>/);
+  assert.match(html, /<dt>Experimental Comfort Index<\/dt>\s*<dd>65<\/dd>/);
+  assert.match(html, /<dt>Classification<\/dt>\s*<dd>Mixed comfort<\/dd>/);
+  assert.match(html, /<dt>Index version<\/dt>\s*<dd>comfort-index-v2<\/dd>/);
   assert.match(html, /Passenger Comfort/);
   assert.match(html, /Driver Control/);
   assert.match(html, /Confidence Markers/);
