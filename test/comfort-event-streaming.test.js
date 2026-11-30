@@ -3,10 +3,12 @@ import assert from "node:assert/strict";
 
 import {
   EVENT_MOTION_DETAIL_LIMITS,
+  MAX_SPEED_CONTEXT_GAP_MS,
   POST_WINDOW_INCOMPLETE_NOTE,
   SAMPLE_CAP_REDUCTION,
   createComfortEventDetector,
   detectComfortEvents,
+  findNearestSpeedMetersPerSecond,
 } from "../src/comfort-events.js";
 import { createComfortReport } from "../src/comfort-report.js";
 import { createTripDatasetExport } from "../src/trip-export.js";
@@ -28,9 +30,9 @@ const MAX_RETAINED_PER_EVENT =
 
 test("streaming detection and the batch API produce the same Comfort Events from one core", () => {
   const motion = mixedEventMotion();
-  const gps = [gpsSample(T0, 12), gpsSample(T0 + 20_000, 9)];
+  const gps = mixedEventGps();
   const detector = createComfortEventDetector({
-    findSpeedMetersPerSecond: (timestamp) => nearestSpeed(gps, timestamp),
+    findSpeedMetersPerSecond: (timestamp) => findNearestSpeedMetersPerSecond(gps, timestamp),
   });
   const streamed = [];
 
@@ -54,6 +56,8 @@ test("streaming detection and the batch API produce the same Comfort Events from
     ],
   );
   assert.deepEqual(streamed, batch);
+  assert.equal(batch[4].metrics.speedAtPeakMetersPerSecond, 13);
+  assert.equal(batch[5].metrics.speedResponse, "reduced");
   assert.deepEqual(detectComfortEvents(motion).map((event) => event.type), batch.map((event) => event.type));
 });
 
@@ -61,7 +65,7 @@ test("live motion readings become stored Comfort Events with monotonic IDs, pers
   const store = createMemoryTripStore();
   const recorder = createTripRecorder({ store, createTripId: () => "trip-live", deviceId: "d", batchSize: 1_000 });
   const motion = mixedEventMotion();
-  const gps = [gpsSample(T0, 12), gpsSample(T0 + 20_000, 9)];
+  const gps = mixedEventGps();
 
   await recorder.startTrip({ mountingMode: "fixed-mount" });
 
@@ -185,8 +189,8 @@ test("GPS enriches finalized Comfort Events during recording without changing id
   await recorder.startTrip({ mountingMode: "fixed-mount" });
   await recordAll(recorder, [
     ...verticalImpactMotion(T0),
-    ...roughRoadMotion(T0 + 5_000, 20),
-    ...quietMotion(T0 + 7_000, 20),
+    ...roughRoadMotion(T0 + 5_000, 100), // T0 + 5 s .. T0 + 9.95 s
+    ...quietMotion(T0 + 10_000, 20),
   ]);
 
   const [impactBefore, roughBefore] = recorder.snapshot().comfortEvents;
@@ -196,20 +200,30 @@ test("GPS enriches finalized Comfort Events during recording without changing id
   assert.equal(roughBefore.metrics.speedResponse, "unknown");
 
   // A GPS sample without speed enriches nothing.
-  await recorder.recordGpsSample({ ...gpsSample(T0 + 5_000, null) });
+  await recorder.recordGpsSample(gpsSample(T0 + 1_000, null));
   assert.equal(recorder.snapshot().comfortEvents[0].metrics.speedAtPeakMetersPerSecond, null);
 
-  await recorder.recordGpsSample(gpsSample(T0 + 5_000, 13.9));
+  await recorder.recordGpsSample(gpsSample(T0 + 1_000, 13.9));
+  await recorder.recordGpsSample(gpsSample(T0 + 5_500, 12.5));
 
-  const [impactAfter, roughAfter] = recorder.snapshot().comfortEvents;
+  let [impactAfter, roughAfter] = recorder.snapshot().comfortEvents;
 
   assert.equal(impactAfter.metrics.speedAtPeakMetersPerSecond, 13.9);
   assert.match(impactAfter.driverControl.interpretation, /about 50 km\/h/);
-  assert.equal(roughAfter.metrics.speedAtStartMetersPerSecond, 13.9);
-  assert.equal(roughAfter.metrics.speedAtEndMetersPerSecond, 13.9);
-  assert.equal(roughAfter.metrics.speedResponse, "maintained");
-  assert.equal(roughAfter.driverControl.speedResponse, "maintained");
-  assert.match(roughAfter.driverControl.interpretation, /speed was maintained/);
+  // Only the start is near a GPS fix, so the response stays unknown.
+  assert.equal(roughAfter.metrics.speedAtStartMetersPerSecond, 12.5);
+  assert.equal(roughAfter.metrics.speedAtEndMetersPerSecond, null);
+  assert.equal(roughAfter.metrics.speedResponse, "unknown");
+  assert.equal(roughAfter.driverControl.speedResponse, "unknown");
+
+  await recorder.recordGpsSample(gpsSample(T0 + 11_000, 9.1));
+  [impactAfter, roughAfter] = recorder.snapshot().comfortEvents;
+
+  assert.equal(roughAfter.metrics.speedAtStartMetersPerSecond, 12.5);
+  assert.equal(roughAfter.metrics.speedAtEndMetersPerSecond, 9.1);
+  assert.equal(roughAfter.metrics.speedResponse, "reduced");
+  assert.equal(roughAfter.driverControl.speedResponse, "reduced");
+  assert.match(roughAfter.driverControl.interpretation, /speed was reduced/);
 
   for (const [before, after] of [[impactBefore, impactAfter], [roughBefore, roughAfter]]) {
     assert.equal(after.eventId, before.eventId);
@@ -233,6 +247,55 @@ test("GPS enriches finalized Comfort Events during recording without changing id
   // Existing speed context is never overwritten by later GPS.
   await recorder.recordGpsSample(gpsSample(T0 + 50, 2));
   assert.equal(recorder.snapshot().comfortEvents[0].metrics.speedAtPeakMetersPerSecond, 13.9);
+});
+
+test("speed context only comes from GPS samples within the maximum gap", async () => {
+  assert.equal(MAX_SPEED_CONTEXT_GAP_MS, 2000);
+
+  // Rough road with GPS only 10 s before: no speeds, response unknown.
+  const roughMotion = [...quietMotion(T0 + 9_000, 20), ...roughRoadMotion(T0 + 10_000, 20), ...quietMotion(T0 + 11_000, 20)];
+  const [rough] = detectComfortEvents({ streams: { motion: roughMotion, gps: [gpsSample(T0, 14)] } });
+
+  assert.equal(rough.type, "rough-road-segment");
+  assert.equal(rough.metrics.speedAtStartMetersPerSecond, null);
+  assert.equal(rough.metrics.speedAtEndMetersPerSecond, null);
+  assert.equal(rough.metrics.speedResponse, "unknown");
+  assert.equal(rough.driverControl.speedResponse, "unknown");
+  assert.match(rough.driverControl.interpretation, /could not be estimated/);
+
+  // Vertical impact with GPS 5 s away: no speed context.
+  const [impact] = detectComfortEvents({
+    streams: { motion: verticalImpactMotion(T0 + 10_000), gps: [gpsSample(T0 + 15_000, 12)] },
+  });
+
+  assert.equal(impact.type, "vertical-impact");
+  assert.equal(impact.metrics.speedAtPeakMetersPerSecond, null);
+  assert.match(impact.driverControl.interpretation, /without GPS speed context/);
+
+  // While recording, a 5 s rough road with GPS only near its start finalizes
+  // with an unknown response; a later GPS sample within 2 s of the end fills
+  // the end speed and the response becomes known.
+  const store = createMemoryTripStore();
+  const recorder = createTripRecorder({ store, createTripId: () => "trip-gap", deviceId: "d" });
+  const longRough = [...quietMotion(T0 + 9_000, 20), ...roughRoadMotion(T0 + 10_000, 100), ...quietMotion(T0 + 15_000, 20)];
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recorder.recordGpsSample(gpsSample(T0 + 9_500, 14));
+  await recordAll(recorder, longRough);
+
+  let [recorded] = recorder.snapshot().comfortEvents;
+  assert.equal(recorded.type, "rough-road-segment");
+  assert.equal(recorded.metrics.speedAtStartMetersPerSecond, 14);
+  assert.equal(recorded.metrics.speedAtEndMetersPerSecond, null);
+  assert.equal(recorded.metrics.speedResponse, "unknown");
+  assert.equal(recorded.driverControl.speedResponse, "unknown");
+
+  await recorder.recordGpsSample(gpsSample(recorded.endedAtMs + 1_500, 8));
+  [recorded] = recorder.snapshot().comfortEvents;
+  assert.equal(recorded.metrics.speedAtStartMetersPerSecond, 14);
+  assert.equal(recorded.metrics.speedAtEndMetersPerSecond, 8);
+  assert.equal(recorded.metrics.speedResponse, "reduced");
+  assert.equal(recorded.driverControl.speedResponse, "reduced");
 });
 
 test("no GPS enrichment happens after a Trip is finished", async () => {
@@ -534,16 +597,10 @@ function gpsSample(timestamp, speedMetersPerSecond) {
   return { timestamp, latitude: 0, longitude: 0, speedMetersPerSecond, accuracyMeters: 8 };
 }
 
-function nearestSpeed(samples, timestamp) {
-  let best = null;
-
-  for (const sample of samples) {
-    if (!best || Math.abs(sample.timestamp - timestamp) < Math.abs(best.timestamp - timestamp)) {
-      best = sample;
-    }
-  }
-
-  return best?.speedMetersPerSecond ?? null;
+// GPS near the vertical impact (T0 + 11 s) and both ends of the rough road
+// (T0 + 14 s .. T0 + 15.45 s); the far-away fix at T0 gives them no context.
+function mixedEventGps() {
+  return [gpsSample(T0, 12), gpsSample(T0 + 11_000, 13), gpsSample(T0 + 14_000, 11), gpsSample(T0 + 15_500, 9)];
 }
 
 function storedEvent(eventId) {

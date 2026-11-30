@@ -21,6 +21,10 @@ export const EVENT_MOTION_DETAIL_LIMITS = Object.freeze({
   postSampleCap: 40,
 });
 export const SAMPLE_CAP_REDUCTION = "sample-cap";
+// GPS speed context only counts when the nearest GPS sample with a speed is
+// this close in time; otherwise speed context is unknown rather than guessed
+// from a distant fix (ADR 0003).
+export const MAX_SPEED_CONTEXT_GAP_MS = 2000;
 export const POST_WINDOW_INCOMPLETE_NOTE = "post-window-incomplete";
 
 // The pre-event ring buffer is the only motion history kept while no Comfort
@@ -639,8 +643,10 @@ function strongestAbs(first, second) {
 /**
  * Fills missing GPS speed context on a finalized Comfort Event in place.
  *
- * Only speed fields that are still null are filled, together with the Driver
- * Control wording derived from them. Event identity, type, timestamps, and
+ * Only speed fields that are still null are filled, from GPS samples within
+ * MAX_SPEED_CONTEXT_GAP_MS (the lookup enforces it), together with the Driver
+ * Control wording derived from them. A rough-road speed response stays
+ * "unknown" until both start and end speeds are known. Event identity, type, timestamps, and
  * core motion metrics never change. Returns true when anything was filled.
  * The Trip recorder calls this only while a Trip is recording.
  */
@@ -716,7 +722,7 @@ function createVerticalImpactDriverControlInterpretation(speedAtPeak) {
   return `A single vertical impact is a limited Driver Control signal; it was recorded ${formatSpeedContext(speedAtPeak)}.`;
 }
 
-export function findNearestSpeedMetersPerSecond(samples, timestamp) {
+export function findNearestSpeedMetersPerSecond(samples, timestamp, maxGapMs = MAX_SPEED_CONTEXT_GAP_MS) {
   if (!Number.isFinite(timestamp)) {
     return null;
   }
@@ -737,7 +743,11 @@ export function findNearestSpeedMetersPerSecond(samples, timestamp) {
     }
   }
 
-  return nearestSample?.speedMetersPerSecond ?? null;
+  if (!nearestSample || nearestDistance > maxGapMs) {
+    return null;
+  }
+
+  return nearestSample.speedMetersPerSecond;
 }
 
 function classifySpeedResponse(speedAtStart, speedAtEnd) {
