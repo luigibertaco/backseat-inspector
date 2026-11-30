@@ -42,7 +42,14 @@ test("streaming detection and the batch API produce the same Comfort Events from
 
   streamed.push(...detector.finish());
 
-  const batch = detectComfortEvents({ streams: { motion, gps } });
+  // Calibrated flat on a console, so the batch Trip detector's vehicle frame
+  // is exactly the core's default device-axis mapping (an estimated frame
+  // would tilt the axes very slightly and shift rounded jerk values).
+  const batch = detectComfortEvents({
+    mountingMode: "horizontal-console",
+    calibration: { placement: { gravity: { x: 0, y: 0, z: 9.81 } } },
+    streams: { motion, gps },
+  });
 
   assert.deepEqual(
     batch.map((event) => event.type),

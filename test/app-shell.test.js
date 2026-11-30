@@ -273,24 +273,24 @@ test("Comfort Report screen separates Raw View, Trusted View, Passenger Comfort,
       streams: {
         motion: [
           { timestamp: 0, acceleration: { x: 0, y: 0, z: 0.1 } },
-          ...heldMotion(250, 1_100, { y: -3.2, z: 0.1 }),
-          { timestamp: 1250, acceleration: { x: 0, y: 0, z: 1.8 } },
-          { timestamp: 1500, acceleration: { x: 0, y: 0, z: -1.9 } },
-          { timestamp: 1750, acceleration: { x: 0, y: 0, z: 2.1 } },
-          { timestamp: 2000, acceleration: { x: 0, y: 0, z: -1.7 } },
-          { timestamp: 2250, acceleration: { x: 0, y: 0, z: 1.6 } },
-          { timestamp: 2500, acceleration: { x: 0, y: 0, z: 0.2 } },
+          ...heldMotion(250, 1_500, { y: -3.2, z: 0.1 }),
+          { timestamp: 1750, acceleration: { x: 0, y: 0, z: 1.8 } },
+          { timestamp: 2000, acceleration: { x: 0, y: 0, z: -1.9 } },
+          { timestamp: 2250, acceleration: { x: 0, y: 0, z: 2.1 } },
+          { timestamp: 2500, acceleration: { x: 0, y: 0, z: -1.7 } },
+          { timestamp: 2750, acceleration: { x: 0, y: 0, z: 1.6 } },
+          { timestamp: 3000, acceleration: { x: 0, y: 0, z: 0.2 } },
         ],
         gps: [
           {
-            timestamp: 1250,
+            timestamp: 1750,
             latitude: 0,
             longitude: 0,
             speedMetersPerSecond: 11.9,
             accuracyMeters: 8,
           },
           {
-            timestamp: 2250,
+            timestamp: 2750,
             latitude: 0,
             longitude: 0.001,
             speedMetersPerSecond: 9.7,
@@ -304,7 +304,7 @@ test("Comfort Report screen separates Raw View, Trusted View, Passenger Comfort,
   assert.match(html, /Raw View/);
   assert.match(html, /captured Trip summaries and every detected Comfort Event before confidence weighting/);
   assert.match(html, /Motion readings outside Comfort Events are counted but not kept/);
-  assert.match(html, /<dt>Motion Samples Observed<\/dt>\s*<dd>24<\/dd>/);
+  assert.match(html, /<dt>Motion Samples Observed<\/dt>\s*<dd>32<\/dd>/);
   assert.match(html, /<dt>Event Samples Kept<\/dt>\s*<dd>0<\/dd>/);
   assert.doesNotMatch(html, /raw Trip data|raw motion stream/i);
   assert.match(html, /Trusted View/);
@@ -367,7 +367,7 @@ test("Comfort Report screen renders Trip Review controls for Event Labels and wh
   assert.match(html, /Missed Comfort Events/);
   assert.match(html, /Review notes/);
   assert.match(html, /data-trip-review-action="save"/);
-  assert.match(html, /eventLabel:hard-braking-600-1050-0/);
+  assert.match(html, /eventLabel:hard-braking-600-1450-0/);
 });
 
 test("Comfort Report screen renders a saved Trip Review summary", () => {
@@ -379,10 +379,10 @@ test("Comfort Report screen renders a saved Trip Review summary", () => {
         submittedAt: "2026-05-19T10:20:00.000Z",
         eventLabels: [
           {
-            eventId: "hard-braking-600-1050-0",
+            eventId: "hard-braking-600-1450-0",
             eventType: "hard-braking",
             eventStartedAtMs: 600,
-            eventEndedAtMs: 1050,
+            eventEndedAtMs: 1450,
             label: "correct",
             note: "Passenger felt this one.",
           },
@@ -419,10 +419,10 @@ function tripWithHostileText() {
       submittedAt: "2026-05-19T10:20:00.000Z",
       eventLabels: [
         {
-          eventId: "hard-braking-600-1050-0",
+          eventId: "hard-braking-600-1450-0",
           eventType: "hard-braking",
           eventStartedAtMs: 600,
-          eventEndedAtMs: 1050,
+          eventEndedAtMs: 1450,
           label: "correct",
           note: HOSTILE_TEXT,
         },
@@ -456,7 +456,7 @@ test("Trip Review textareas round-trip escaped stored text", () => {
     activeTrip: tripWithHostileText(),
   });
 
-  for (const name of ["missedComfortEvents", "notes", "eventNote:hard-braking-600-1050-0"]) {
+  for (const name of ["missedComfortEvents", "notes", "eventNote:hard-braking-600-1450-0"]) {
     const match = html.match(new RegExp(`<textarea name="${name}" rows="2">([\\s\\S]*?)</textarea>`));
 
     assert.ok(match, `expected textarea ${name}`);
@@ -613,7 +613,7 @@ function tripForReview() {
     streams: {
       motion: [
         { timestamp: 0, acceleration: { x: 0, y: 0, z: 0.1 } },
-        ...heldMotion(250, 1_100, { y: -3.2, z: 0.1 }),
+        ...heldMotion(250, 1_500, { y: -3.2, z: 0.1 }),
       ],
       gps: [],
     },

@@ -16,7 +16,7 @@ test("thresholds and filter constants are exported together with the bumped algo
     filter: {
       sustainedTimeConstantMs: 300,
       abruptLateralTimeConstantMs: 100,
-      verticalTimeConstantMs: 50,
+      verticalTimeConstantMs: 20,
       resetGapMs: 1000,
     },
     jerkWindowMs: 150,
@@ -90,6 +90,28 @@ test("the same physical scenario sampled at 30, 60, and 100 Hz yields the same C
   assert.equal(reference[0].metrics.peakMetersPerSecondSquared, -4);
   assert.equal(reference[1].metrics.peakMetersPerSecondSquared, 3);
   assert.ok(reference[3].metrics.peakMetersPerSecondSquared >= 3.5);
+});
+
+test("a short 80 ms 5 m/s² pothole jolt survives the vertical filter as a vertical impact", () => {
+  for (const shape of ["half-sine", "rectangular"]) {
+    for (const hz of [60, 100]) {
+      const motion = sampleScenario(
+        hz,
+        (t) => {
+          if (t < 1_000 || t >= 1_080) {
+            return {};
+          }
+
+          return { z: shape === "half-sine" ? 5 * Math.sin((Math.PI * (t - 1_000)) / 80) : 5 };
+        },
+        3_000,
+      );
+      const events = detectComfortEvents(motion);
+
+      assert.deepEqual(events.map((event) => event.type), ["vertical-impact"], `${shape} ${hz} Hz`);
+      assert.ok(events[0].metrics.peakMetersPerSecondSquared >= 4, `${shape} ${hz} Hz peak ${events[0].metrics.peakMetersPerSecondSquared}`);
+    }
+  }
 });
 
 test("60 s of 60 Hz Gaussian sensor noise produces no Comfort Events", () => {
@@ -199,7 +221,8 @@ function physicalScenario(t) {
   }
 
   if (t >= 15_000 && t < 18_000) {
-    vertical += Math.sign(Math.sin((2 * Math.PI * (t - 15_000)) / 500)) * 2.2;
+    // Asymmetric so the strongest peak has a definite sign at every rate.
+    vertical += Math.sin((2 * Math.PI * (t - 15_000)) / 500) >= 0 ? 2.4 : -2.0;
   }
 
   return { x: lateral, y: longitudinal, z: vertical };

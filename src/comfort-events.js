@@ -46,7 +46,7 @@ export const COMFORT_EVENT_ALGORITHM = deepFreeze({
   filter: {
     sustainedTimeConstantMs: 300,
     abruptLateralTimeConstantMs: 100,
-    verticalTimeConstantMs: 50,
+    verticalTimeConstantMs: 20,
     resetGapMs: 1000,
   },
   jerkWindowMs: 150,

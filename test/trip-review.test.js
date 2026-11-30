@@ -42,7 +42,7 @@ test("Trip Review stores Event Labels and optional notes for detected Comfort Ev
     eventId: report.comfortEvents[0].eventId,
     eventType: "hard-braking",
     eventStartedAtMs: 600,
-    eventEndedAtMs: 1050,
+    eventEndedAtMs: 1450,
     label: "correct",
     note: "Felt exactly like the report described.",
   });
@@ -145,24 +145,24 @@ function finishedTripWithEvents() {
     streams: {
       motion: [
         { timestamp: 0, acceleration: { x: 0, y: 0, z: 0.1 } },
-        ...heldMotion(250, 1_100, { y: -3.2, z: 0.1 }),
-        { timestamp: 1250, acceleration: { x: 0, y: 0, z: 1.8 } },
-        { timestamp: 1500, acceleration: { x: 0, y: 0, z: -1.9 } },
-        { timestamp: 1750, acceleration: { x: 0, y: 0, z: 2.1 } },
-        { timestamp: 2000, acceleration: { x: 0, y: 0, z: -1.7 } },
-        { timestamp: 2250, acceleration: { x: 0, y: 0, z: 1.6 } },
-        { timestamp: 2500, acceleration: { x: 0, y: 0, z: 0.2 } },
+        ...heldMotion(250, 1_500, { y: -3.2, z: 0.1 }),
+        { timestamp: 1750, acceleration: { x: 0, y: 0, z: 1.8 } },
+        { timestamp: 2000, acceleration: { x: 0, y: 0, z: -1.9 } },
+        { timestamp: 2250, acceleration: { x: 0, y: 0, z: 2.1 } },
+        { timestamp: 2500, acceleration: { x: 0, y: 0, z: -1.7 } },
+        { timestamp: 2750, acceleration: { x: 0, y: 0, z: 1.6 } },
+        { timestamp: 3000, acceleration: { x: 0, y: 0, z: 0.2 } },
       ],
       gps: [
         {
-          timestamp: 1250,
+          timestamp: 1750,
           latitude: 0,
           longitude: 0,
           speedMetersPerSecond: 11.9,
           accuracyMeters: 8,
         },
         {
-          timestamp: 2250,
+          timestamp: 2750,
           latitude: 0,
           longitude: 0.001,
           speedMetersPerSecond: 9.7,

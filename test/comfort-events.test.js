@@ -139,7 +139,7 @@ test("detects isolated vertical impact Comfort Events with speed context", () =>
     streams: {
       motion: [
         ...heldMotion(0, 1_000, { z: 0.1 }),
-        // A 150 ms impact; the light vertical filter keeps most of its peak.
+        // A 150 ms impact; the light vertical filter keeps its peak.
         ...heldMotion(1_000, 1_150, { z: 3.9 }),
         ...heldMotion(1_150, 2_000, { z: 0.2 }),
       ],
@@ -159,14 +159,14 @@ test("detects isolated vertical impact Comfort Events with speed context", () =>
   assert.match(events[0].driverControl.interpretation, /single vertical impact/i);
   assert.deepEqual(events[0].metrics, {
     axis: "vertical",
-    peakMetersPerSecondSquared: 3.7,
-    peakAbsMetersPerSecondSquared: 3.7,
-    peakJerkMetersPerSecondCubed: 24.1,
-    peakAbsJerkMetersPerSecondCubed: 24.1,
+    peakMetersPerSecondSquared: 3.9,
+    peakAbsMetersPerSecondSquared: 3.9,
+    peakJerkMetersPerSecondCubed: 25.3,
+    peakAbsJerkMetersPerSecondCubed: 25.3,
     speedAtPeakMetersPerSecond: 13.1,
     sampleCount: 3,
     filtered: true,
-    filterTimeConstantMs: 50,
+    filterTimeConstantMs: 20,
   });
 });
 

@@ -133,7 +133,7 @@ for (const placement of [
 
     assert.deepEqual(events.map((event) => event.type), ["vertical-impact"]);
     assert.equal(events[0].metrics.axis, "vertical");
-    assert.equal(events[0].metrics.peakMetersPerSecondSquared, 4.2);
+    assert.equal(events[0].metrics.peakMetersPerSecondSquared, 4.4);
   });
 }
 
@@ -322,7 +322,7 @@ function brakingMotion(gravity, mountingMode, start = T0) {
   ];
 }
 
-// A 150 ms 4.4 m/s² bump; the light vertical filter reports a 4.2 m/s² peak.
+// A 150 ms 4.4 m/s² bump; the light vertical filter keeps its 4.4 m/s² peak.
 function bumpMotion(gravity, mountingMode, start = T0) {
   const placement = { gravity, mountingMode };
 
