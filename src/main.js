@@ -1,6 +1,7 @@
 import { collectCalibrationSamples } from "./calibration-capture.js";
 import { createAppShell, renderAppShell, renderRecordingLiveView } from "./app-shell.js";
 import { createComfortReport } from "./comfort-report.js";
+import { patchRecordingLiveView } from "./live-view-patch.js";
 import { bindTripPersistenceLifecycle } from "./page-lifecycle.js";
 import { createBrowserPermissionFlow } from "./permissions.js";
 import { createEpochClock } from "./sensor-normalization.js";
@@ -11,6 +12,7 @@ import {
   createResilientStorage,
   getOrCreateLocalDeviceId,
 } from "./trip-recorder.js";
+import { createSettingsStore } from "./settings.js";
 import { createTripReviewFromFormData } from "./trip-review.js";
 import { createTripSession } from "./trip-session.js";
 import { createBrowserWakeLockController } from "./wake-lock.js";
@@ -22,10 +24,14 @@ const permissionFlow = createBrowserPermissionFlow(globalThis);
 const storage = createResilientStorage(() => globalThis.localStorage);
 const tripStore = createLocalStorageTripStore(storage);
 let lastLiveStatusHtml = null;
+// A control to focus after the next full render instead of the first pressed
+// button (so toggling a setting keeps focus on that toggle).
+let focusAfterRender = null;
 const session = createTripSession({
   permissionFlow,
   store: tripStore,
   deviceId: getOrCreateLocalDeviceId(storage),
+  settings: createSettingsStore(storage),
   clock: createEpochClock(),
   navigate: (screenId) => shell.goToScreen(screenId),
   requestFullRender: render,
@@ -118,6 +124,12 @@ async function handleClick(control) {
     return;
   }
 
+  if (control.dataset.action === "toggle-comfort-signal") {
+    focusAfterRender = "[data-action='toggle-comfort-signal']";
+    session.setShowComfortSignal(!session.state.showComfortSignal);
+    return;
+  }
+
   if (control.dataset.screen) {
     shell.goToScreen(control.dataset.screen);
     render();
@@ -183,8 +195,13 @@ async function handleAction(control) {
 function render() {
   if (app) {
     app.innerHTML = renderAppShell(shell, permissionFlow.snapshot(), session.state);
-    app.querySelector("[aria-pressed='true']")?.focus();
+    (
+      (focusAfterRender && app.querySelector(focusAfterRender)) ||
+      app.querySelector("[aria-pressed='true']")
+    )?.focus();
   }
+
+  focusAfterRender = null;
 
   // A full render supersedes any pending live render.
   session.cancelLiveRender();
@@ -200,24 +217,14 @@ function renderLive() {
     return;
   }
 
-  const panel = app.querySelector(".app-panel");
-  const statusRegion = app.querySelector("[data-region='recording-status']");
+  const patch = patchRecordingLiveView(app, renderRecordingLiveView(shell, session.state), lastLiveStatusHtml);
 
-  if (!panel || !statusRegion) {
+  if (patch.fullRender) {
     render();
     return;
   }
 
-  const { panelClass, statusHtml } = renderRecordingLiveView(shell, session.state);
-
-  if (panel.className !== panelClass) {
-    panel.className = panelClass;
-  }
-
-  if (statusHtml !== lastLiveStatusHtml) {
-    statusRegion.outerHTML = statusHtml;
-    lastLiveStatusHtml = statusHtml;
-  }
+  lastLiveStatusHtml = patch.statusHtml;
 }
 
 function exportActiveTripDataset(browser, trip) {

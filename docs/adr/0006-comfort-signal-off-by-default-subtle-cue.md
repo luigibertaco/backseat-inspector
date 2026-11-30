@@ -1,0 +1,5 @@
+# Comfort Signal off by default; subtle cue when enabled
+
+The live Comfort Signal is off by default. A per-device setting on the start screen turns it on, intended for a passenger holding the phone or for testing, with help text telling users to leave it off if the driver can see the screen. When it is on, the Trip screen shows only a thin, low-contrast bar along its top edge whose colour follows the Comfort Signal's tone; it no longer recolours the whole panel, and it never animates or flashes. When it is off, recording does not compute a Comfort Signal at all.
+
+The phone is often mounted where the driver can see it, and a whole-screen colour change several times a second draws the eye during exactly the moments that matter, which goes against the non-distracting Trip screen and the passenger-comfort (not driver-judging) framing of [ADR 0003](0003-evaluate-passenger-comfort-instead-of-driving-safety.md). We accept that most Trips record with no live feedback; the Comfort Report remains the main output.

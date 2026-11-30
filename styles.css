@@ -33,6 +33,7 @@ button {
 }
 
 .app-panel {
+  position: relative;
   display: grid;
   gap: 22px;
   padding: 28px;
@@ -40,33 +41,42 @@ button {
   border-radius: 8px;
   background: rgba(255, 255, 255, 0.92);
   box-shadow: 0 18px 44px rgba(24, 44, 35, 0.1);
-  transition:
-    background 240ms ease,
-    border-color 240ms ease,
-    box-shadow 240ms ease;
 }
 
-.app-panel.comfort-signal-calm {
-  border-color: #c9d8cf;
-  background: #fbfcfa;
+/*
+ * Live Comfort Signal cue (off by default; ADR 0006): a thin, low-contrast
+ * bar along the panel's top edge. Positioned out of the grid flow so it adds
+ * no gap. Tone changes swap colour instantly: no transition, animation, or
+ * flashing.
+ */
+.comfort-cue {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: 4px;
+  border-radius: 8px 8px 0 0;
+  background: #e3ebe5;
+  pointer-events: none;
 }
 
-.app-panel.comfort-signal-noticeable {
-  border-color: #d8c76f;
-  background: #fff8d7;
-  box-shadow: 0 18px 44px rgba(111, 89, 31, 0.14);
+.comfort-cue-noticeable {
+  background: #e6dcaa;
 }
 
-.app-panel.comfort-signal-uncomfortable {
-  border-color: #d99755;
-  background: #fff0dd;
-  box-shadow: 0 18px 44px rgba(124, 73, 26, 0.18);
+.comfort-cue-uncomfortable {
+  background: #e4c3a2;
 }
 
-.app-panel.comfort-signal-strong {
-  border-color: #c65f55;
-  background: #ffe8e3;
-  box-shadow: 0 18px 44px rgba(124, 45, 36, 0.2);
+.comfort-cue-strong {
+  background: #ddb1aa;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comfort-cue {
+    transition: none;
+    animation: none;
+  }
 }
 
 .app-header {
@@ -148,6 +158,36 @@ h1 {
 }
 
 .mounting-mode small {
+  color: #5d6a62;
+  font-size: 0.82rem;
+  line-height: 1.35;
+}
+
+.live-cue-setting {
+  display: grid;
+  gap: 6px;
+}
+
+.setting-toggle {
+  justify-self: start;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 1px solid #c9d4ca;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #344139;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.setting-toggle[aria-pressed="true"] {
+  border-color: #214f4b;
+  background: #e5eeee;
+  color: #173d39;
+}
+
+.setting-help {
+  margin: 0;
   color: #5d6a62;
   font-size: 0.82rem;
   line-height: 1.35;

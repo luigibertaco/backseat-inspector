@@ -13,10 +13,10 @@ The MVP is under active development as a small, static web app with modular brow
 MVP flow:
 
 1. Open the app in iPhone Safari over HTTPS.
-2. Choose the phone mounting mode.
+2. Choose the phone mounting mode. Optionally turn on the live Comfort Signal (off by default; for a passenger holding the phone or for testing).
 3. Tap Start Trip to grant motion and location permissions from that explicit user action.
 4. Calibrate while the car is stopped (about 2.5 s). If calibration warns, calibrate again or start anyway; a lower-confidence start adds its Confidence Markers to the Trip.
-5. Record the Trip with a minimal, non-distracting Comfort Signal.
+5. Record the Trip on a minimal Trip screen showing operational status; with the live Comfort Signal on, a thin, low-contrast bar along the top edge also shows its tone.
 6. Finish the Trip and review the generated Comfort Report.
 7. Add Event Labels and export the full local dataset as JSON.
 
@@ -55,7 +55,7 @@ The Comfort Report should separate Passenger Comfort from Driver Control. For ex
 - Interrupted-trip recovery.
 - Stored Trips list on the start screen: open a finished Trip's Comfort Report again, or delete it (with an in-app confirmation). A short notice before Start says precise location is recorded and stays on the device unless exported.
 - Minimal Trip screen showing operational status only.
-- Ambient Comfort Signal for comfort peaks.
+- Optional live Comfort Signal, off by default and remembered per device: when turned on from the start screen ("Leave off if the driver can see the screen"), the Trip screen shows a thin, low-contrast bar along its top edge whose tone follows comfort peaks, with no full-screen colour changes, animation, or flashing. See [ADR 0006](docs/adr/0006-comfort-signal-off-by-default-subtle-cue.md).
 - Post-trip Comfort Report with Raw View (captured Trip summaries and all detected Comfort Events before confidence weighting) and Trusted View.
 - Experimental Comfort Index from 0 to 100 with a human-readable classification.
 - Comfort Event list with human-friendly explanations and technical metrics.

@@ -99,7 +99,8 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
   const calibration = shell.currentScreen.id === "start" ? (tripRecording?.calibration ?? null) : null;
 
   return `
-    <section class="${escapeHtml(renderPanelClass(shell, tripRecording?.comfortSignal))}" aria-labelledby="screen-title">
+    <section class="app-panel" aria-labelledby="screen-title">
+      ${renderComfortSignalCue(shell, tripRecording)}
       <header class="app-header">
         <div class="brand-mark" aria-hidden="true">BI</div>
         <div>
@@ -128,6 +129,7 @@ function renderTripSetup(shell, permissionDiagnostics, tripRecording, calibratio
 
   return [
     calibrating ? "" : renderMountingModes(shell),
+    calibrating ? "" : renderComfortSignalSetting(shell, tripRecording?.showComfortSignal),
     calibrating ? "" : renderPermissionDiagnostics(shell, permissionDiagnostics),
     calibration ? "" : renderTripRecovery(shell, tripRecording?.recovery),
     calibration ? "" : renderStoredTrips(shell, tripRecording?.storedTrips),
@@ -181,14 +183,15 @@ function renderCalibration(shell, calibration) {
 
 /**
  * The parts of the recording screen that change while a Trip records: the
- * panel class (Comfort Signal) and the recording status list. The render
- * scheduler patches only these, so the Finish button and the rest of the
- * screen are not recreated on every tick (a recreated button can swallow a
- * tap whose pointerdown and pointerup land on different elements).
+ * Comfort Signal cue's class (null when the cue is off) and the recording
+ * status list. The render scheduler patches only these, so the Finish button
+ * and the rest of the screen are not recreated on every tick (a recreated
+ * button can swallow a tap whose pointerdown and pointerup land on different
+ * elements).
  */
 export function renderRecordingLiveView(shell, tripRecording = null) {
   return {
-    panelClass: renderPanelClass(shell, tripRecording?.comfortSignal),
+    cueClass: comfortSignalCueClass(shell, tripRecording),
     statusHtml: renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock).trim(),
   };
 }
@@ -224,14 +227,46 @@ function renderAppNotices(error, notices = []) {
   `;
 }
 
-function renderPanelClass(shell, comfortSignal) {
-  const classes = ["app-panel"];
+const COMFORT_SIGNAL_TONES = new Set(["calm", "noticeable", "uncomfortable", "strong"]);
 
-  if (shell.currentScreen.id === "recording" && comfortSignal?.className) {
-    classes.push(comfortSignal.className);
+// The live Comfort Signal is off by default (ADR 0006). When it is on, the
+// recording screen shows only a thin, low-contrast bar along the panel's top
+// edge; the panel itself is never recoloured. Returns null for no cue.
+function comfortSignalCueClass(shell, tripRecording) {
+  const tone = tripRecording?.comfortSignal?.tone;
+
+  if (shell.currentScreen.id !== "recording" || tripRecording?.showComfortSignal !== true || !tone) {
+    return null;
   }
 
-  return classes.join(" ");
+  return `comfort-cue comfort-cue-${COMFORT_SIGNAL_TONES.has(tone) ? tone : "calm"}`;
+}
+
+function renderComfortSignalCue(shell, tripRecording) {
+  const cueClass = comfortSignalCueClass(shell, tripRecording);
+
+  if (!cueClass) {
+    return "";
+  }
+
+  return `<div class="${escapeHtml(cueClass)}" data-region="comfort-cue" aria-hidden="true"></div>`;
+}
+
+function renderComfortSignalSetting(shell, showComfortSignal) {
+  if (shell.currentScreen.id !== "start") {
+    return "";
+  }
+
+  const enabled = showComfortSignal === true;
+
+  return `
+    <div class="live-cue-setting">
+      <button class="setting-toggle" type="button" data-action="toggle-comfort-signal" aria-pressed="${enabled}" aria-describedby="comfort-signal-help">
+        Live Comfort Signal: ${enabled ? "On" : "Off"}
+      </button>
+      <p id="comfort-signal-help" class="setting-help">Shows a small cue while recording. Leave off if the driver can see the screen.</p>
+    </div>
+  `;
 }
 
 function renderScreenTabs(shell) {
