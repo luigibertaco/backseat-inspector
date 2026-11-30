@@ -2,15 +2,15 @@
 
 Backseat Inspector is an experimental web app for reviewing how smooth and comfortable a Trip felt for passengers.
 
-The project is designed as a static, browser-based MVP that can be hosted on GitHub Pages and used from iPhone Safari. During a Trip, it records motion, orientation, gyroscope data when available, GPS samples, calibration state, and Trip metadata. After the Trip, it generates a local Comfort Report that highlights Comfort Events such as hard braking, strong acceleration, uncomfortable turns, vertical impacts, rough-road segments, and periods with Confidence Markers.
+The project is designed as a static, browser-based MVP that can be hosted on GitHub Pages and used from iPhone Safari. During a Trip, it observes motion, orientation, and gyroscope readings when available, and keeps full GPS samples, captured motion summaries, calibration state, and Trip metadata. Ordinary motion readings are used live and then discarded; only Event Motion Detail around Comfort Events is retained. After the Trip, it generates a local Comfort Report that highlights Comfort Events such as hard braking, strong acceleration, uncomfortable turns, vertical impacts, rough-road segments, and periods with Confidence Markers.
 
 The goal is not to judge driving safety. Backseat Inspector focuses on Passenger Comfort and smoothness, with a transparent Comfort Index that can be tuned over time from exported Trip data and Trip Reviews.
 
 ## Project Status
 
-This repository is at the product-definition stage. The first implementation should prioritize a small, static web app with modular browser-side code and deterministic local exports.
+The MVP is under active development as a small, static web app with modular browser-side code and deterministic local exports. Trips are stored locally using the compact schema version "2" described in [ADR 0004](docs/adr/0004-keep-compact-trips-and-discard-no-event-motion.md).
 
-Planned MVP flow:
+MVP flow:
 
 1. Open the app in iPhone Safari over HTTPS.
 2. Grant motion and location permissions from an explicit user action.
@@ -27,12 +27,12 @@ Planned MVP flow:
 - Privacy-aware: exported files may contain precise location history and should be treated as sensitive.
 - Passenger Comfort only: avoid safety, danger, fuel economy, and efficiency claims.
 - Experimental Comfort Index: every index should be versioned, explainable, and open to correction.
-- Data preservation: low-confidence data receives Confidence Markers; it is not deleted.
+- Data preservation: low-confidence data receives Confidence Markers; it is not deleted. Ordinary no-event motion readings are transient capture input, not preserved Trip data.
 - Testable algorithms: calibration, analysis, Comfort Index calculation, persistence, and export should be modular and covered by tests.
 
 ## What The App Measures
 
-Backseat Inspector is expected to collect separate timestamped streams for motion and GPS because browser sensors report at different frequencies.
+Backseat Inspector consumes timestamped motion and GPS readings separately because browser sensors report at different frequencies. Full GPS samples are kept with the Trip; motion readings are summarized and only retained as Event Motion Detail around Comfort Events.
 
 The first version should analyze:
 
@@ -49,16 +49,16 @@ The Comfort Report should separate Passenger Comfort from Driver Control. For ex
 - Mounting mode selection for fixed mount or horizontal console placement.
 - Calibration while stopped, including stability and levelness checks.
 - Best-effort screen wake lock support with visible status.
-- Batched local persistence during recording.
+- Compact local persistence during recording: full GPS samples, captured motion summaries, and Comfort Events, without a full raw motion stream.
 - Interrupted-trip recovery.
 - Minimal Trip screen showing operational status only.
 - Ambient Comfort Signal for comfort peaks.
-- Post-trip Comfort Report with Raw View and Trusted View.
+- Post-trip Comfort Report with Raw View (captured Trip summaries and all detected Comfort Events before confidence weighting) and Trusted View.
 - Experimental Comfort Index from 0 to 100 with a human-readable classification.
 - Comfort Event list with human-friendly explanations and technical metrics.
 - Event Labels: correct, false positive, too mild, too severe.
 - Trip Review with whole-trip perception, missed events, and notes.
-- Deterministic JSON export including streams, events, analysis, Trip Review data, schema version, and algorithm version.
+- Deterministic JSON export including full GPS samples, captured motion summaries, Comfort Events with Event Motion Detail, analysis, Trip Review data, schema version, and algorithm version.
 
 ## Out Of Scope For The MVP
 
@@ -82,7 +82,7 @@ Suggested modules:
 - `calibration`: derives gravity, noise, initial orientation, confidence, and warnings.
 - `recorder`: coordinates trip state, buffers, and batched writes.
 - `persistence`: isolates IndexedDB or equivalent local storage behavior.
-- `analysis`: converts raw streams into derived acceleration, jerk, Comfort Events, and Confidence Markers.
+- `analysis`: converts live motion and GPS readings into derived acceleration, jerk, Comfort Events with Event Motion Detail, and Confidence Markers.
 - `comfort-index`: turns Comfort Events and Confidence Markers into the Comfort Index and classifications.
 - `review`: stores Event Labels and Trip Reviews.
 - `export`: produces deterministic JSON exports.
