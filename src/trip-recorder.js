@@ -14,6 +14,9 @@ export const TRIP_SCHEMA_VERSION = "2";
 // so interrupted-Trip recovery has a recent summary. No-event motion readings
 // never write by themselves.
 export const DEFAULT_SUMMARY_CHECKPOINT_INTERVAL_MS = 10_000;
+// GPS-triggered writes are coalesced: the first GPS sample after the cooldown
+// writes right away, later ones inside it share one trailing write.
+export const DEFAULT_GPS_PERSIST_INTERVAL_MS = 5_000;
 const STORAGE_PROBE_KEY = "backseat-inspector.storage-probe";
 
 export const STORAGE_UNAVAILABLE_NOTICE =
@@ -33,6 +36,9 @@ export function createTripRecorder({
   summaryCheckpointIntervalMs = DEFAULT_SUMMARY_CHECKPOINT_INTERVAL_MS,
   setInterval: startInterval = (callback, ms) => globalThis.setInterval(callback, ms),
   clearInterval: stopInterval = (handle) => globalThis.clearInterval(handle),
+  gpsPersistIntervalMs = DEFAULT_GPS_PERSIST_INTERVAL_MS,
+  setTimeout: startTimeout = (callback, ms) => globalThis.setTimeout(callback, ms),
+  clearTimeout: stopTimeout = (handle) => globalThis.clearTimeout(handle),
 } = {}) {
   let activeTrip = initialTrip ? normalizeCompactTrip(clone(initialTrip)) : null;
   // True when the in-memory Trip has changes (only motion summary updates)
@@ -40,6 +46,10 @@ export function createTripRecorder({
   let hasUnsavedChanges = false;
   let storageStatus = initialTrip ? describeStorePersistence(store) : null;
   let checkpointTimer = null;
+  // GPS write cooldown: while it runs, GPS samples set gpsWritePending and
+  // one trailing write happens when it ends.
+  let gpsCooldownTimer = null;
+  let gpsWritePending = false;
   // Detector state is not persisted: after recovery it starts fresh and only
   // finalized Comfort Events (and the next event sequence) carry over.
   let detector = createDetector();
@@ -102,9 +112,17 @@ export function createTripRecorder({
         }
       }
 
-      // GPS is low frequency and a preserved Trip fact, so every sample is
-      // written promptly for interrupted-Trip recovery.
-      await persist();
+      // GPS is a preserved Trip fact, so it is written promptly for
+      // interrupted-Trip recovery, but at most once per gpsPersistIntervalMs
+      // so a growing Trip is not re-serialized on every fix.
+      if (gpsCooldownTimer === null) {
+        await persist();
+        startGpsCooldown();
+      } else {
+        hasUnsavedChanges = true;
+        gpsWritePending = true;
+      }
+
       return clone(sample);
     },
     async recordConfidenceMarker(marker) {
@@ -137,7 +155,7 @@ export function createTripRecorder({
     },
     async finishTrip() {
       ensureRecording(activeTrip);
-      stopSummaryCheckpoints();
+      stopTimers();
       // Force-finalize open and pending Comfort Events so recent events are
       // kept; their Event Motion Detail notes an incomplete post window.
       storeFinalizedComfortEvents(activeTrip, detector.finish());
@@ -150,8 +168,20 @@ export function createTripRecorder({
       hasUnsavedChanges = false;
       return finishedTrip;
     },
+    // Stops background writes (summary checkpoints and the trailing GPS
+    // write) without finishing the Trip, e.g. when capture is abandoned and
+    // the stored Trip is left for interrupted-Trip recovery.
+    dispose() {
+      stopTimers();
+    },
     get hasUnsavedChanges() {
       return hasUnsavedChanges;
+    },
+    get hasPendingGpsWrite() {
+      return gpsWritePending;
+    },
+    get hasPendingTimers() {
+      return checkpointTimer !== null || gpsCooldownTimer !== null;
     },
     // Cheap counters for the recording screen; safe to call on every render
     // tick because it never clones the Trip.
@@ -185,6 +215,47 @@ export function createTripRecorder({
 
     hasUnsavedChanges = false;
     storageStatus = describeStorePersistence(store);
+    // Any write includes the GPS samples a trailing write was waiting for.
+    stopGpsCooldown();
+  }
+
+  function startGpsCooldown() {
+    stopGpsCooldown();
+
+    if (!(gpsPersistIntervalMs > 0)) {
+      return;
+    }
+
+    gpsCooldownTimer = startTimeout(() => {
+      gpsCooldownTimer = null;
+
+      if (!gpsWritePending || activeTrip?.status !== "recording") {
+        gpsWritePending = false;
+        return;
+      }
+
+      // The trailing write restarts the cooldown, so GPS causes at most one
+      // write per interval. The storage status reflects a failed write.
+      persist()
+        .then(startGpsCooldown)
+        .catch(() => {});
+    }, gpsPersistIntervalMs);
+    gpsCooldownTimer?.unref?.();
+    gpsCooldownTimer ??= null;
+  }
+
+  function stopGpsCooldown() {
+    if (gpsCooldownTimer !== null) {
+      stopTimeout(gpsCooldownTimer);
+    }
+
+    gpsCooldownTimer = null;
+    gpsWritePending = false;
+  }
+
+  function stopTimers() {
+    stopSummaryCheckpoints();
+    stopGpsCooldown();
   }
 
   function startSummaryCheckpoints() {

@@ -154,34 +154,159 @@ test("no-event motion readings never write by themselves, however many arrive", 
   assert.equal((await store.loadActiveTrip()).motionSummary.observedCount, 0);
 });
 
-test("GPS samples persist promptly, carrying the latest motion summary", async () => {
+test("GPS writes are coalesced: 10 samples over 4 s cause one leading and one trailing write", async () => {
   const store = createMemoryTripStore();
+  const timeouts = createFakeTimeouts();
   const recorder = createTripRecorder({
     store,
     createTripId: () => "trip-gps",
     deviceId: "d",
     ...createFakeInterval().options,
+    ...timeouts.options,
   });
 
   await recorder.startTrip({ mountingMode: "horizontal-console" });
   await recorder.recordMotionSample(quietMotion(0));
   await recorder.recordMotionSample(quietMotion(1));
+  const writesAfterStart = store.writes.length;
 
-  for (const timestamp of [1000, 2000]) {
-    const writesBefore = store.writes.length;
+  for (let index = 0; index < 10; index += 1) {
+    await recorder.recordGpsSample(gpsSample(index * 400));
 
-    await recorder.recordGpsSample({ timestamp, latitude: -34.9285, longitude: 138.6007, accuracyMeters: 7 });
-    assert.equal(store.writes.length, writesBefore + 1);
+    if (index === 0) {
+      // The first GPS sample persists right away, with the motion summary.
+      assert.equal(store.writes.length, writesAfterStart + 1);
+      assert.equal((await store.loadActiveTrip()).motionSummary.observedCount, 2);
+    }
+
+    await timeouts.advance(400);
   }
 
-  const persisted = await store.loadActiveTrip();
+  assert.equal(store.writes.length, writesAfterStart + 1);
+  assert.equal(recorder.hasPendingGpsWrite, true);
+  assert.equal(timeouts.lastDelayMs, 5_000);
 
+  await timeouts.advance(1_000);
+
+  assert.equal(store.writes.length, writesAfterStart + 2);
+  assert.equal(recorder.hasPendingGpsWrite, false);
   assert.equal(recorder.hasUnsavedChanges, false);
-  assert.equal(persisted.motionSummary.observedCount, 2);
   assert.deepEqual(
-    persisted.streams.gps.map((sample) => sample.timestamp),
-    [1000, 2000],
+    (await store.loadActiveTrip()).streams.gps.map((sample) => sample.timestamp),
+    Array.from({ length: 10 }, (_, index) => index * 400),
   );
+
+  // The trailing write restarts the cooldown; with nothing new, it ends quietly.
+  await timeouts.advance(10_000);
+  assert.equal(store.writes.length, writesAfterStart + 2);
+  assert.equal(timeouts.pendingCount, 0);
+});
+
+test("an immediate write absorbs a pending trailing GPS write", async () => {
+  const store = createMemoryTripStore();
+  const timeouts = createFakeTimeouts();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-gps-event",
+    deviceId: "d",
+    ...createFakeInterval().options,
+    ...timeouts.options,
+  });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recorder.recordGpsSample(gpsSample(0));
+  await recorder.recordGpsSample(gpsSample(1000));
+  const writesBefore = store.writes.length;
+
+  assert.equal(recorder.hasPendingGpsWrite, true);
+
+  // A Confidence Marker (like a finalized Comfort Event) writes immediately
+  // and carries the waiting GPS sample with it.
+  await recorder.recordConfidenceMarker({ type: "gps-unavailable", severity: "medium" });
+
+  assert.equal(store.writes.length, writesBefore + 1);
+  assert.equal(recorder.hasPendingGpsWrite, false);
+  assert.equal(timeouts.pendingCount, 0);
+  assert.equal((await store.loadActiveTrip()).streams.gps.length, 2);
+
+  await timeouts.advance(10_000);
+  assert.equal(store.writes.length, writesBefore + 1);
+
+  // With the cooldown cleared, the next GPS sample writes right away again.
+  await recorder.recordGpsSample(gpsSample(2000));
+  assert.equal(store.writes.length, writesBefore + 2);
+});
+
+test("a finalized Comfort Event writes immediately and absorbs a pending GPS write", async () => {
+  const store = createMemoryTripStore();
+  const timeouts = createFakeTimeouts();
+  const recorder = createTripRecorder({
+    store,
+    createTripId: () => "trip-gps-ce",
+    deviceId: "d",
+    ...createFakeInterval().options,
+    ...timeouts.options,
+  });
+
+  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  await recorder.recordGpsSample(gpsSample(1_700_000_000_000));
+  await recorder.recordGpsSample(gpsSample(1_700_000_000_500));
+  assert.equal(recorder.hasPendingGpsWrite, true);
+
+  let finalizedAt = null;
+
+  for (const sample of hardBrakingMotion()) {
+    const writesBefore = store.writes.length;
+    await recorder.recordMotionSample(sample);
+
+    if (recorder.recordingStatus().comfortEvents > 0) {
+      finalizedAt = store.writes.length - writesBefore;
+      break;
+    }
+  }
+
+  assert.equal(finalizedAt, 1, "the finalizing reading wrote once");
+  assert.equal(recorder.hasPendingGpsWrite, false);
+  assert.equal(timeouts.pendingCount, 0);
+
+  const persisted = await store.loadActiveTrip();
+  assert.equal(persisted.comfortEvents.length, 1);
+  assert.equal(persisted.streams.gps.length, 2);
+});
+
+test("finishing or disposing leaves no pending recorder timers", async () => {
+  for (const end of ["finish", "dispose"]) {
+    const store = createMemoryTripStore();
+    const timeouts = createFakeTimeouts();
+    const interval = createFakeInterval();
+    const recorder = createTripRecorder({
+      store,
+      createTripId: () => `trip-${end}`,
+      deviceId: "d",
+      ...interval.options,
+      ...timeouts.options,
+    });
+
+    await recorder.startTrip({ mountingMode: "fixed-mount" });
+    await recorder.recordGpsSample(gpsSample(0));
+    await recorder.recordGpsSample(gpsSample(1000));
+    assert.equal(recorder.hasPendingTimers, true);
+
+    if (end === "finish") {
+      const finished = await recorder.finishTrip();
+      assert.equal(finished.streams.gps.length, 2);
+    } else {
+      recorder.dispose();
+    }
+
+    const writes = store.writes.length;
+
+    assert.equal(recorder.hasPendingTimers, false);
+    assert.equal(timeouts.pendingCount, 0);
+    assert.equal(interval.active, false);
+    await timeouts.advance(10_000);
+    assert.equal(store.writes.length, writes);
+  }
 });
 
 test("the motion summary is checkpointed on a slow interval, only when it changed", async () => {
@@ -651,6 +776,75 @@ function createFakeStorage() {
     },
     removeItem(key) {
       values.delete(key);
+    },
+  };
+}
+
+function gpsSample(timestamp) {
+  return { timestamp, latitude: -34.9285, longitude: 138.6007, speedMetersPerSecond: 12, accuracyMeters: 7 };
+}
+
+// A clear hard-braking pulse at 60 Hz followed by quiet readings, long enough
+// for the streaming detector to finalize the event.
+function hardBrakingMotion() {
+  const start = 1_700_000_000_000;
+
+  return Array.from({ length: 360 }, (_, index) => {
+    const braking = index >= 60 && index < 120;
+
+    return {
+      timestamp: start + Math.round((index * 1000) / 60),
+      acceleration: { x: 0, y: braking ? -4 : 0, z: 0 },
+      intervalMs: 16,
+    };
+  });
+}
+
+// Fake setTimeout/clearTimeout with a controllable clock for GPS write coalescing.
+function createFakeTimeouts() {
+  let current = 0;
+  let timers = [];
+  let nextId = 1;
+
+  return {
+    lastDelayMs: null,
+    get pendingCount() {
+      return timers.length;
+    },
+    async advance(ms) {
+      const target = current + ms;
+
+      for (;;) {
+        const due = timers.filter((timer) => timer.at <= target).sort((a, b) => a.at - b.at)[0];
+
+        if (!due) {
+          break;
+        }
+
+        timers = timers.filter((timer) => timer !== due);
+        current = due.at;
+        due.callback();
+        // Let the async write (and any cooldown restart) settle.
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+
+      current = target;
+    },
+    get options() {
+      const fake = this;
+
+      return {
+        setTimeout(callback, delayMs) {
+          const id = nextId;
+          nextId += 1;
+          fake.lastDelayMs = delayMs;
+          timers.push({ id, at: current + delayMs, callback });
+          return id;
+        },
+        clearTimeout(id) {
+          timers = timers.filter((timer) => timer.id !== id);
+        },
+      };
     },
   };
 }

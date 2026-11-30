@@ -306,6 +306,7 @@ async function applyTripRecovery(action) {
   if (action === "discard") {
     await tripRecovery.discardTrip();
     activeTrip = null;
+    recorder?.dispose();
     recorder = null;
     comfortSignal = null;
     stopComfortSignalDecay();
@@ -340,6 +341,7 @@ async function withCaptureCleanup(begin) {
     capture?.stop();
     capture = null;
     liveRenderScheduler.cancel();
+    recorder?.dispose();
     recorder = null;
     activeTrip = null;
     comfortSignal = null;
