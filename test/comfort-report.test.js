@@ -148,6 +148,45 @@ test("Comfort Index is experimental and changes classification when Confidence M
   );
 });
 
+test("a gps-unavailable Confidence Marker is listed but does not reduce Trusted View event influence", () => {
+  const trip = tripWithEventsAndConfidenceMarkers();
+  trip.confidenceMarkers = [
+    {
+      type: "gps-unavailable",
+      severity: "medium",
+      affectsEventInfluence: false,
+      reason: "Location was unavailable during this Trip, so Comfort Events may be missing speed context.",
+      startedAtMs: 1_700_000_000_000,
+    },
+  ];
+
+  const report = createComfortReport(trip);
+
+  assert.equal(report.confidenceMarkers.length, 1);
+  assert.equal(report.trustedView.confidenceAdjustment.markerCount, 1);
+  assert.equal(report.trustedView.confidenceAdjustment.eventImpactMultiplier, 1);
+  assert.deepEqual(
+    report.trustedView.passengerComfort.comfortIndex,
+    report.rawView.passengerComfort.comfortIndex,
+  );
+});
+
+test("calibration markers still reduce Trusted View influence alongside a gps-unavailable marker", () => {
+  const trip = tripWithEventsAndConfidenceMarkers();
+  trip.confidenceMarkers.push({
+    type: "gps-unavailable",
+    severity: "medium",
+    affectsEventInfluence: false,
+    reason: "Location access was denied.",
+  });
+
+  const report = createComfortReport(trip);
+
+  assert.equal(report.trustedView.confidenceAdjustment.markerCount, 2);
+  assert.equal(report.trustedView.confidenceAdjustment.eventImpactMultiplier, 0.45);
+  assert.equal(report.trustedView.passengerComfort.comfortIndex.score, 84);
+});
+
 test("Comfort Report separates Passenger Comfort from Driver Control", () => {
   const report = createComfortReport(tripWithEventsAndConfidenceMarkers());
 

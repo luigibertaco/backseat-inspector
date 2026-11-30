@@ -46,6 +46,7 @@ test("denied location during a Trip adds one gps-unavailable Confidence Marker",
   const [marker] = recorder.snapshot().confidenceMarkers;
   assert.equal(marker.type, "gps-unavailable");
   assert.equal(marker.severity, "medium");
+  assert.equal(marker.affectsEventInfluence, false);
   assert.equal(marker.startedAtMs, 1_700_000_000_123);
   assert.match(marker.reason, /speed context/);
   assert.deepEqual((await store.loadActiveTrip()).confidenceMarkers, [marker]);

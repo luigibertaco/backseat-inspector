@@ -54,6 +54,8 @@ export function createBrowserTripCapture({
       recorder.recordConfidenceMarker({
         type: "gps-unavailable",
         severity: "medium",
+        // Lost GPS removes speed context only; motion-derived Comfort Events keep full influence.
+        affectsEventInfluence: false,
         reason,
         startedAtMs: clock.now(),
       }),

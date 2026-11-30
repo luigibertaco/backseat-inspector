@@ -128,11 +128,15 @@ function calculateTrustedEventImpactMultiplier(confidenceMarkers) {
     return DEFAULT_EVENT_IMPACT_MULTIPLIER;
   }
 
-  return confidenceMarkers.reduce(
-    (multiplier, marker) =>
-      Math.min(multiplier, CONFIDENCE_MARKER_MULTIPLIERS[marker.severity] ?? multiplier),
-    DEFAULT_EVENT_IMPACT_MULTIPLIER,
-  );
+  // Markers with `affectsEventInfluence: false` (e.g. lost GPS) only remove context;
+  // the motion-derived Comfort Events stay as trustworthy, so they keep full influence.
+  return confidenceMarkers
+    .filter((marker) => marker.affectsEventInfluence !== false)
+    .reduce(
+      (multiplier, marker) =>
+        Math.min(multiplier, CONFIDENCE_MARKER_MULTIPLIERS[marker.severity] ?? multiplier),
+      DEFAULT_EVENT_IMPACT_MULTIPLIER,
+    );
 }
 
 function createConfidenceAdjustment(confidenceMarkers, eventImpactMultiplier) {
