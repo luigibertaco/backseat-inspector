@@ -364,10 +364,12 @@ test("a continued interrupted Trip resumes summary checkpoints", async () => {
   const recorder = await recovery.continueTrip(interval.options);
 
   assert.equal(interval.active, true);
+  // Continuing writes its recording-gap Confidence Marker once.
+  assert.equal(store.writes.length, 1);
   await recorder.recordMotionSample(quietMotion(0));
   await interval.fire();
 
-  assert.equal(store.writes.length, 1);
+  assert.equal(store.writes.length, 2);
   assert.equal((await store.loadActiveTrip()).motionSummary.observedCount, 1);
 });
 

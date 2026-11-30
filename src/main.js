@@ -1,6 +1,7 @@
 import { createAppShell, formatActionError, renderAppShell, renderRecordingLiveView } from "./app-shell.js";
 import { createComfortReport } from "./comfort-report.js";
 import { createComfortSignal } from "./comfort-signal.js";
+import { bindTripPersistenceLifecycle } from "./page-lifecycle.js";
 import { createBrowserPermissionFlow, describeMotionBlock } from "./permissions.js";
 import { createRenderScheduler } from "./render-scheduler.js";
 import { createEpochClock } from "./sensor-normalization.js";
@@ -92,10 +93,10 @@ if (app) {
 
 // Leaving the page is the likeliest interruption, so checkpoint the motion
 // summary right away instead of waiting for the next summary interval.
-globalThis.document?.addEventListener?.("visibilitychange", () => {
-  if (globalThis.document.visibilityState === "hidden") {
-    recorder?.checkpoint().catch((error) => console.error(error));
-  }
+bindTripPersistenceLifecycle({
+  document: globalThis.document,
+  window: globalThis,
+  getRecorder: () => recorder,
 });
 
 async function runUserAction(control, action) {

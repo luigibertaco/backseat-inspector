@@ -5,6 +5,7 @@ import {
   findNearestSpeedMetersPerSecond,
 } from "./comfort-events.js";
 import { createMotionSummary, observeMotionSample } from "./motion-summary.js";
+import { createRecordingGapMarker, findLastRecordedTimeMs, RECORDING_GAP_MARKER } from "./recording-gap.js";
 import {
   createEventDetailReducedMarker,
   createStoragePersistenceFailedMarker,
@@ -62,6 +63,8 @@ export function createTripRecorder({
   // While finishing, repeat finish calls share this promise (no double finish).
   let finishing = null;
   let checkpointTimer = null;
+  // In-flight checkpoint() write, shared by overlapping checkpoint calls.
+  let checkpointing = null;
   // GPS write cooldown: while it runs, GPS samples set gpsWritePending and
   // one trailing write happens when it ends.
   let gpsCooldownTimer = null;
@@ -156,15 +159,25 @@ export function createTripRecorder({
       return clone(activeTrip);
     },
     // Writes the Trip only if it has unsaved changes (the motion summary).
-    // Runs on the summary checkpoint interval and can be called when the page
-    // is hidden. Returns whether a write happened.
-    async checkpoint() {
-      if (activeTrip?.status !== "recording" || !hasUnsavedChanges) {
-        return false;
+    // Runs on the summary checkpoint interval and when the page is hidden or
+    // unloaded. Returns whether a write happened. A checkpoint requested while
+    // one is still writing (e.g. `visibilitychange` then `pagehide` back to
+    // back) shares that write instead of writing again.
+    checkpoint() {
+      if (checkpointing) {
+        return checkpointing.then(() => false);
       }
 
-      await persist();
-      return true;
+      if (activeTrip?.status !== "recording" || !hasUnsavedChanges) {
+        return Promise.resolve(false);
+      }
+
+      checkpointing = persist()
+        .then(() => true)
+        .finally(() => {
+          checkpointing = null;
+        });
+      return checkpointing;
     },
     // Finishing order (the caller stops browser capture first):
     // 1. stop background writes; 2. set one stable `finishedAt`; 3. force-
@@ -413,8 +426,12 @@ export async function recoverInterruptedTrip({ store, now = () => new Date().toI
     notices,
     trip: clone(interruptedTrip),
     actions: ["continue", "finish", "discard"],
+    // Continuing records a `recording-gap` Confidence Marker from the last
+    // known recorded time to now (epoch ms) and writes it right away, so a
+    // second interruption keeps it. A failed write does not stop continuing:
+    // the marker stays in memory and the storage status shows the failure.
     async continueTrip(recorderOptions = {}) {
-      return createTripRecorder({
+      const recorder = createTripRecorder({
         ...recorderOptions,
         store,
         now,
@@ -422,6 +439,17 @@ export async function recoverInterruptedTrip({ store, now = () => new Date().toI
         schemaVersion: interruptedTrip.schemaVersion,
         initialTrip: interruptedTrip,
       });
+      const resumedAtMs = (recorderOptions.nowMs ?? (() => Date.now()))();
+
+      await recorder
+        .recordConfidenceMarker(
+          createRecordingGapMarker({
+            startedAtMs: findLastRecordedTimeMs(interruptedTrip),
+            endedAtMs: resumedAtMs,
+          }),
+        )
+        .catch(() => {});
+      return recorder;
     },
     async finishTrip() {
       const trip = clone(interruptedTrip);
@@ -772,17 +800,26 @@ function holdTripToBudget(trip, nowMs) {
   return budget.json === null ? { ...budget, json: JSON.stringify(trip) } : budget;
 }
 
-// Adds a Confidence Marker unless the Trip already has one of that type.
-// Returns whether it was added.
+// Adds a Confidence Marker unless the Trip already has the same one: one per
+// type, except `recording-gap`, where each interruption is its own marker
+// (one per gap start). Returns whether it was added.
 function addConfidenceMarker(trip, marker) {
   trip.confidenceMarkers ??= [];
 
-  if (trip.confidenceMarkers.some((existing) => existing.type === marker.type)) {
+  if (trip.confidenceMarkers.some((existing) => isSameConfidenceMarker(existing, marker))) {
     return false;
   }
 
   trip.confidenceMarkers.push(marker);
   return true;
+}
+
+function isSameConfidenceMarker(existing, marker) {
+  if (existing.type !== marker.type) {
+    return false;
+  }
+
+  return marker.type !== RECORDING_GAP_MARKER || existing.startedAtMs === marker.startedAtMs;
 }
 
 function activeTripKey(keyPrefix) {
