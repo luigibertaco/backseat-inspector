@@ -46,6 +46,9 @@ export const COMFORT_SIGNAL_DECAY_INTERVAL_MS = 250;
  * calibration's Confidence Markers). Continuing an interrupted Trip keeps its
  * stored calibration and does not calibrate again.
  */
+// Lint allow-list: ESLint's complexity counts each defaulted option below, so
+// this factory's injectable dependencies (not branching) put it over 15.
+// eslint-disable-next-line complexity -- TODO(#49): revisit if the body grows branches
 export function createTripSession({
   permissionFlow,
   store,

@@ -97,7 +97,6 @@ function findMountingMode(mountingModeId) {
 
 export function renderAppShell(shell = createAppShell(), permissionDiagnostics = null, tripRecording = null) {
   const calibration = shell.currentScreen.id === "start" ? (tripRecording?.calibration ?? null) : null;
-  const calibrating = calibration?.status === "calibrating";
 
   return `
     <section class="${escapeHtml(renderPanelClass(shell, tripRecording?.comfortSignal))}" aria-labelledby="screen-title">
@@ -111,10 +110,7 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
       <p class="screen-copy">${shell.currentScreen.body}</p>
       ${renderAppNotices(tripRecording?.error, tripRecording?.notices)}
       ${renderCalibration(shell, calibration)}
-      ${calibrating ? "" : renderMountingModes(shell)}
-      ${calibrating ? "" : renderPermissionDiagnostics(shell, permissionDiagnostics)}
-      ${calibration ? "" : renderTripRecovery(shell, tripRecording?.recovery)}
-      ${calibration ? "" : renderStoredTrips(shell, tripRecording?.storedTrips)}
+      ${renderTripSetup(shell, permissionDiagnostics, tripRecording, calibration)}
       ${renderTripRecordingStatus(shell, tripRecording?.recordingStatus, tripRecording?.wakeLock)}
       ${renderComfortReport(shell, tripRecording?.activeTrip)}
       ${renderScreenTabs(shell)}
@@ -122,6 +118,20 @@ export function renderAppShell(shell = createAppShell(), permissionDiagnostics =
       ${renderPrimaryAction(shell, calibration)}
     </section>
   `;
+}
+
+// Mounting modes and permission diagnostics are hidden while calibrating;
+// Trip recovery and stored Trips while any calibration is shown. Joined with
+// the same line breaks and indentation as the rest of the shell markup.
+function renderTripSetup(shell, permissionDiagnostics, tripRecording, calibration) {
+  const calibrating = calibration?.status === "calibrating";
+
+  return [
+    calibrating ? "" : renderMountingModes(shell),
+    calibrating ? "" : renderPermissionDiagnostics(shell, permissionDiagnostics),
+    calibration ? "" : renderTripRecovery(shell, tripRecording?.recovery),
+    calibration ? "" : renderStoredTrips(shell, tripRecording?.storedTrips),
+  ].join("\n      ");
 }
 
 // While calibrating, Start Trip is disabled; once calibration has warnings,

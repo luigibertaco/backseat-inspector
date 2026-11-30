@@ -26,42 +26,48 @@ export function createMotionSummary() {
  * reading itself is not referenced afterwards.
  */
 export function observeMotionSample(summary, sample) {
-  const timestamp = sample?.timestamp;
-
   summary.observedCount += 1;
+  observeTimestamp(summary, sample?.timestamp);
+  observeAcceleration(summary, sample?.acceleration);
+  observeRotationRate(summary, sample?.rotationRate);
+  return summary;
+}
 
-  if (Number.isFinite(timestamp)) {
-    if (Number.isFinite(summary.lastTimestamp)) {
-      const gapMs = timestamp - summary.lastTimestamp;
-
-      if (gapMs >= 0 && (summary.maxGapMs === null || gapMs > summary.maxGapMs)) {
-        summary.maxGapMs = gapMs;
-      }
-    }
-
-    summary.firstTimestamp ??= timestamp;
-    summary.lastTimestamp = timestamp;
+function observeTimestamp(summary, timestamp) {
+  if (!Number.isFinite(timestamp)) {
+    return;
   }
 
-  const acceleration = sample?.acceleration;
+  if (Number.isFinite(summary.lastTimestamp)) {
+    const gapMs = timestamp - summary.lastTimestamp;
 
-  if (acceleration && AXES.some((axis) => Number.isFinite(acceleration[axis]))) {
-    summary.accelerationSampleCount += 1;
-
-    for (const axis of AXES) {
-      const value = acceleration[axis];
-
-      if (Number.isFinite(value) && Math.abs(value) > summary.peakAbsAcceleration[axis]) {
-        summary.peakAbsAcceleration[axis] = Math.abs(value);
-      }
+    if (gapMs >= 0 && (summary.maxGapMs === null || gapMs > summary.maxGapMs)) {
+      summary.maxGapMs = gapMs;
     }
   }
 
-  const rotationRate = sample?.rotationRate;
+  summary.firstTimestamp ??= timestamp;
+  summary.lastTimestamp = timestamp;
+}
 
+function observeAcceleration(summary, acceleration) {
+  if (!acceleration || !AXES.some((axis) => Number.isFinite(acceleration[axis]))) {
+    return;
+  }
+
+  summary.accelerationSampleCount += 1;
+
+  for (const axis of AXES) {
+    const value = acceleration[axis];
+
+    if (Number.isFinite(value) && Math.abs(value) > summary.peakAbsAcceleration[axis]) {
+      summary.peakAbsAcceleration[axis] = Math.abs(value);
+    }
+  }
+}
+
+function observeRotationRate(summary, rotationRate) {
   if (rotationRate && Object.values(rotationRate).some(Number.isFinite)) {
     summary.rotationRateSampleCount += 1;
   }
-
-  return summary;
 }

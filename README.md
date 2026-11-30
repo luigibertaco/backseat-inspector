@@ -137,9 +137,13 @@ Prerequisite:
 Local commands:
 
 ```sh
+npm install
 npm run dev
 npm test
+npm run lint
 ```
+
+`npm install` fetches the only dev dependency, ESLint. `npm run lint` fails when any function in `src/` has a cyclomatic complexity above 15 (ESLint's `complexity` rule; no stylistic rules). The app itself still has no runtime dependencies or build step.
 
 `npm run dev` serves the app at `http://localhost:4173`. Set `PORT` to use a different port:
 

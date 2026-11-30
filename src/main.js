@@ -149,6 +149,11 @@ async function handleClick(control) {
     return;
   }
 
+  await handleAction(control);
+}
+
+// Export and the primary action, after every more specific control above.
+async function handleAction(control) {
   if (control.dataset.action === "export-json") {
     control.disabled = true;
     exportActiveTripDataset(globalThis, session.state.activeTrip);
