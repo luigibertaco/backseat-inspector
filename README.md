@@ -48,6 +48,7 @@ The Comfort Report should separate Passenger Comfort from Driver Control. For ex
 - iPhone/Safari-first permission flow for motion, orientation, and location.
 - Mounting mode selection for fixed mount or horizontal console placement.
 - Calibration while stopped, including stability and levelness checks.
+- Vehicle-frame detection: calibration gravity gives "up" and the mounting mode gives "forward" (fixed mount: out of the back of the phone; horizontal console: toward the top of the phone), so braking, turns, and bumps are read on vehicle axes whatever the phone's orientation. Without calibration the axes are estimated from the first second of readings and the Trip gets a `vehicle-frame-estimated` Confidence Marker.
 - Best-effort screen wake lock support with visible status.
 - Compact local persistence during recording: full GPS samples, captured motion summaries, and Comfort Events, without a full raw motion stream.
 - Interrupted-trip recovery.

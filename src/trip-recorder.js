@@ -1,6 +1,6 @@
 import {
   countEventMotionDetailSamples,
-  createComfortEventDetector,
+  createTripComfortEventDetector,
   enrichComfortEventSpeedContext,
   findNearestSpeedMetersPerSecond,
 } from "./comfort-events.js";
@@ -13,6 +13,7 @@ import {
   isTripSizeTight,
   measureTripSize,
 } from "./trip-storage-budget.js";
+import { createVehicleFrameEstimatedMarker, isEstimatedVehicleFrame } from "./vehicle-frame.js";
 
 // Schema "2" is the compact Trip contract from ADR 0004: full GPS samples,
 // captured motion summaries, stored Comfort Events, and Confidence Markers.
@@ -396,8 +397,34 @@ export function createTripRecorder({
     checkpointTimer = null;
   }
 
+  // The detector turns readings into vehicle axes from the Trip's
+  // calibration gravity and mounting mode. Without usable calibration it
+  // estimates them from the first readings, and the Trip gets a
+  // `vehicle-frame-estimated` Confidence Marker (written with the next save).
   function createDetector() {
-    return createComfortEventDetector({ findSpeedMetersPerSecond: findTripSpeed });
+    const trip = activeTrip;
+
+    return createTripComfortEventDetector({
+      calibration: trip?.calibration ?? null,
+      mountingMode: trip?.mountingMode ?? null,
+      findSpeedMetersPerSecond: findTripSpeed,
+      onVehicleFrame(frameInfo) {
+        if (
+          trip &&
+          isEstimatedVehicleFrame(frameInfo) &&
+          addConfidenceMarker(
+            trip,
+            createVehicleFrameEstimatedMarker({
+              source: frameInfo.source,
+              usedFallbackForward: frameInfo.usedFallbackForward,
+              startedAtMs: nowMs(),
+            }),
+          )
+        ) {
+          hasUnsavedChanges = true;
+        }
+      },
+    });
   }
 
   function findTripSpeed(timestamp) {

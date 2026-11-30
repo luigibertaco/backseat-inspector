@@ -448,7 +448,12 @@ test("finishing force-finalizes pending events and notes post-window-incomplete 
   const store = createMemoryTripStore();
   const recorder = createTripRecorder({ store, createTripId: () => "trip-cut", deviceId: "d" });
 
-  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  // Calibrated flat on a console, matching the fixture's device axes, so no
+  // vehicle-frame-estimated Confidence Marker is added.
+  await recorder.startTrip({
+    mountingMode: "horizontal-console",
+    calibration: { placement: { gravity: { x: 0, y: 0, z: 9.81 } } },
+  });
   // A braking event that has ended but whose post window has not elapsed, and
   // a turn that is still open when the Trip finishes.
   await recordAll(recorder, [

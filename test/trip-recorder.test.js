@@ -100,7 +100,12 @@ test("a long no-event Trip stays compact while motion is observed", async () => 
   const recorder = createTripRecorder({ store, createTripId: () => "trip-long", deviceId: "d" });
   const sampleCount = 60 * 60 * 30; // 30 minutes at 60 Hz
 
-  await recorder.startTrip({ mountingMode: "fixed-mount" });
+  // Calibrated flat on a console, matching the fixture's device axes, so no
+  // vehicle-frame-estimated Confidence Marker is added.
+  await recorder.startTrip({
+    mountingMode: "horizontal-console",
+    calibration: { placement: { gravity: { x: 0, y: 0, z: 9.81 } } },
+  });
   const emptyTripLength = JSON.stringify(recorder.snapshot()).length;
 
   for (let index = 0; index < sampleCount; index += 1) {

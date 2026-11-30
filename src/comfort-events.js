@@ -1,3 +1,10 @@
+import {
+  createVehicleFrame,
+  defaultGravityForMountingMode,
+  flatConsoleToVehicle,
+  isUsableGravity,
+} from "./vehicle-frame.js";
+
 const HARD_BRAKING_THRESHOLD = -2.7;
 const STRONG_ACCELERATION_THRESHOLD = 2.7;
 const UNCOMFORTABLE_TURN_THRESHOLD = 2.2;
@@ -27,28 +34,39 @@ export const SAMPLE_CAP_REDUCTION = "sample-cap";
 export const MAX_SPEED_CONTEXT_GAP_MS = 2000;
 export const POST_WINDOW_INCOMPLETE_NOTE = "post-window-incomplete";
 
+// Without calibration gravity, the Trip detector estimates "up" from the
+// mean accelerationIncludingGravity of the readings in this first window
+// (bounded by the sample cap), holding them back until the frame is known.
+export const VEHICLE_FRAME_ESTIMATE_WINDOW_MS = 1000;
+export const VEHICLE_FRAME_ESTIMATE_SAMPLE_CAP = 120;
+
 // The pre-event ring buffer is the only motion history kept while no Comfort
 // Event is open or pending, so memory stays bounded during long quiet Trips.
 const PRE_EVENT_RING_CAPACITY = EVENT_MOTION_DETAIL_LIMITS.preSampleCap + 1;
 
 /**
  * Batch Comfort Event detection for tests and offline tuning. It feeds every
- * motion reading through the same streaming detector core used while
- * recording, then force-finalizes whatever is still open or pending.
+ * motion reading through the same Trip detector used while recording
+ * (createTripComfortEventDetector, so the vehicle frame is resolved the same
+ * way), then force-finalizes whatever is still open or pending.
  *
  * Accepts a Trip-like object with `streams.motion` (and optional
- * `streams.gps` for speed context) or a plain array of motion readings.
- * Returned events carry Event Motion Detail but no `eventId`; event identity
- * is assigned by the Trip recorder when events finalize.
+ * `streams.gps` for speed context, `calibration` and `mountingMode` for the
+ * vehicle frame) or a plain array of motion readings. Returned events carry
+ * Event Motion Detail but no `eventId`; event identity is assigned by the
+ * Trip recorder when events finalize.
  */
 export function detectComfortEvents(input) {
+  const isTripLike = !Array.isArray(input);
   const motionSamples = Array.isArray(input)
     ? input
     : Array.isArray(input?.streams?.motion)
       ? input.streams.motion
       : [];
-  const gpsSamples = !Array.isArray(input) && Array.isArray(input?.streams?.gps) ? input.streams.gps : [];
-  const detector = createComfortEventDetector({
+  const gpsSamples = isTripLike && Array.isArray(input?.streams?.gps) ? input.streams.gps : [];
+  const detector = createTripComfortEventDetector({
+    calibration: isTripLike ? input?.calibration : null,
+    mountingMode: isTripLike ? input?.mountingMode : null,
     findSpeedMetersPerSecond: (timestamp) => findNearestSpeedMetersPerSecond(gpsSamples, timestamp),
   });
   const events = [];
@@ -62,7 +80,147 @@ export function detectComfortEvents(input) {
 }
 
 /**
+ * Trip-level streaming detector: resolves the Trip's vehicle frame, then runs
+ * the detector core on vehicle-frame values. Same `push`/`finish` contract as
+ * the core.
+ *
+ * The frame's "up" comes from `calibration.placement.gravity` when it is
+ * usable (`source: "calibration"`). Otherwise readings are held back for the
+ * first VEHICLE_FRAME_ESTIMATE_WINDOW_MS (at most
+ * VEHICLE_FRAME_ESTIMATE_SAMPLE_CAP readings) and "up" is the mean of their
+ * `accelerationIncludingGravity` (`source: "estimated"`), or the mounting
+ * mode's default placement when they carry no usable gravity
+ * (`source: "default"`); the held readings are then fed to the core in order.
+ * Forward comes from `mountingMode` (see vehicle-frame.js).
+ *
+ * `onVehicleFrame(info)` is called once when the frame is resolved, with
+ * `{ source, gravity, mountingMode, usedFallbackForward }`, so the recorder
+ * can add a `vehicle-frame-estimated` Confidence Marker. A Trip that ends
+ * before any reading arrives never resolves a frame.
+ */
+export function createTripComfortEventDetector({
+  calibration = null,
+  mountingMode = null,
+  findSpeedMetersPerSecond = () => null,
+  onVehicleFrame = () => {},
+} = {}) {
+  const calibrationGravity = calibration?.placement?.gravity;
+  let core = null;
+  let vehicleFrame = null;
+  const held = [];
+
+  if (isUsableGravity(calibrationGravity)) {
+    resolve("calibration", calibrationGravity);
+  }
+
+  return {
+    push(sample) {
+      if (core) {
+        return core.push(sample);
+      }
+
+      if (!sample || typeof sample !== "object") {
+        return [];
+      }
+
+      held.push(sample);
+
+      const firstTimestamp = held[0].timestamp;
+      const windowElapsed =
+        !Number.isFinite(firstTimestamp) ||
+        !Number.isFinite(sample.timestamp) ||
+        sample.timestamp - firstTimestamp >= VEHICLE_FRAME_ESTIMATE_WINDOW_MS;
+
+      if (!windowElapsed && held.length < VEHICLE_FRAME_ESTIMATE_SAMPLE_CAP) {
+        return [];
+      }
+
+      resolveFromHeldReadings();
+      return flushHeld();
+    },
+    finish() {
+      if (!core) {
+        if (held.length === 0) {
+          return [];
+        }
+
+        resolveFromHeldReadings();
+        return [...flushHeld(), ...core.finish()];
+      }
+
+      return core.finish();
+    },
+    get vehicleFrame() {
+      return vehicleFrame;
+    },
+    get bufferedSampleCount() {
+      return held.length + (core?.bufferedSampleCount ?? 0);
+    },
+    get pendingEventCount() {
+      return core?.pendingEventCount ?? 0;
+    },
+  };
+
+  function resolveFromHeldReadings() {
+    const estimated = estimateGravity(held);
+
+    if (isUsableGravity(estimated)) {
+      resolve("estimated", estimated);
+    } else {
+      resolve("default", defaultGravityForMountingMode(mountingMode));
+    }
+  }
+
+  function resolve(source, gravity) {
+    const frame = createVehicleFrame({ gravity, mountingMode });
+
+    core = createComfortEventDetector({ findSpeedMetersPerSecond, toVehicle: frame.toVehicle });
+    vehicleFrame = {
+      source,
+      gravity: { x: gravity.x, y: gravity.y, z: gravity.z },
+      mountingMode: mountingMode ?? null,
+      usedFallbackForward: frame.usedFallbackForward,
+    };
+    onVehicleFrame({ ...vehicleFrame, gravity: { ...vehicleFrame.gravity } });
+  }
+
+  function flushHeld() {
+    const finalized = [];
+
+    for (const sample of held.splice(0, held.length)) {
+      finalized.push(...core.push(sample));
+    }
+
+    return finalized;
+  }
+}
+
+function estimateGravity(samples) {
+  const vectors = samples
+    .map((sample) => sample?.accelerationIncludingGravity)
+    .filter((vector) => Number.isFinite(vector?.x) && Number.isFinite(vector?.y) && Number.isFinite(vector?.z));
+
+  if (vectors.length === 0) {
+    return null;
+  }
+
+  const total = vectors.reduce(
+    (sum, vector) => ({ x: sum.x + vector.x, y: sum.y + vector.y, z: sum.z + vector.z }),
+    { x: 0, y: 0, z: 0 },
+  );
+
+  return { x: total.x / vectors.length, y: total.y / vectors.length, z: total.z / vectors.length };
+}
+
+/**
  * Streaming Comfort Event detector core.
+ *
+ * Detection is axis-agnostic: `toVehicle(acceleration)` maps each reading's
+ * device-frame `acceleration` to `{ longitudinal, lateral, vertical }`
+ * (positive longitudinal = speeding up, negative = braking; positive lateral
+ * = to the right; positive vertical = up). It defaults to a phone flat on a
+ * console (device y, x, z). Trips use createTripComfortEventDetector, which
+ * supplies the Trip's vehicle frame.
  *
  * `push(sample)` consumes one normalized motion reading and returns the
  * Comfort Events that finalized because of it (usually none). An event
@@ -75,10 +233,15 @@ export function detectComfortEvents(input) {
  * small pre-event ring buffer and the detail for open or pending events is
  * held in memory.
  */
-export function createComfortEventDetector({ findSpeedMetersPerSecond = () => null } = {}) {
+export function createComfortEventDetector({
+  findSpeedMetersPerSecond = () => null,
+  toVehicle = flatConsoleToVehicle,
+} = {}) {
   const ring = [];
   const pending = [];
   let previousSample = null;
+  // Vehicle-frame acceleration of previousSample, for jerk.
+  let previousVehicle = null;
   let brakingSegment = null;
   let accelerationSegment = null;
   let turnSegment = null;
@@ -95,12 +258,14 @@ export function createComfortEventDetector({ findSpeedMetersPerSecond = () => nu
       }
 
       const created = [];
-      const longitudinal = sample.acceleration?.y;
-      const lateral = sample.acceleration?.x;
-      const vertical = sample.acceleration?.z;
+      // All detection runs on vehicle-frame values; Event Motion Detail keeps
+      // the device-frame readings as raw evidence.
+      const vehicle = toVehicle(sample.acceleration ?? null);
+      const { longitudinal, lateral, vertical } = vehicle;
+      const previous = previousSample ? { sample: previousSample, vehicle: previousVehicle } : null;
 
       if (previousSample) {
-        const abruptLateralEvent = detectAbruptLateralVariation(previousSample, sample);
+        const abruptLateralEvent = detectAbruptLateralVariation(previous, sample, lateral);
 
         if (abruptLateralEvent) {
           created.push(
@@ -117,28 +282,28 @@ export function createComfortEventDetector({ findSpeedMetersPerSecond = () => nu
       }
 
       if (Number.isFinite(longitudinal) && longitudinal <= HARD_BRAKING_THRESHOLD) {
-        brakingSegment = appendSample(ring, brakingSegment, previousSample, sample, "y", longitudinal, Math.min);
+        brakingSegment = appendSample(ring, brakingSegment, previous, sample, "longitudinal", longitudinal, Math.min);
       } else if (brakingSegment) {
         created.push(pendingFromSegment(brakingSegment, createHardBrakingEvent));
         brakingSegment = null;
       }
 
       if (Number.isFinite(longitudinal) && longitudinal >= STRONG_ACCELERATION_THRESHOLD) {
-        accelerationSegment = appendSample(ring, accelerationSegment, previousSample, sample, "y", longitudinal, Math.max);
+        accelerationSegment = appendSample(ring, accelerationSegment, previous, sample, "longitudinal", longitudinal, Math.max);
       } else if (accelerationSegment) {
         created.push(pendingFromSegment(accelerationSegment, createStrongAccelerationEvent));
         accelerationSegment = null;
       }
 
       if (Number.isFinite(lateral) && Math.abs(lateral) >= UNCOMFORTABLE_TURN_THRESHOLD) {
-        turnSegment = appendSample(ring, turnSegment, previousSample, sample, "x", lateral, strongestAbs);
+        turnSegment = appendSample(ring, turnSegment, previous, sample, "lateral", lateral, strongestAbs);
       } else if (turnSegment) {
         created.push(pendingFromSegment(turnSegment, createUncomfortableTurnEvent));
         turnSegment = null;
       }
 
       if (Number.isFinite(vertical) && Math.abs(vertical) >= ROUGH_ROAD_VERTICAL_THRESHOLD) {
-        verticalSegment = appendSample(ring, verticalSegment, previousSample, sample, "z", vertical, strongestAbs);
+        verticalSegment = appendSample(ring, verticalSegment, previous, sample, "vertical", vertical, strongestAbs);
       } else if (verticalSegment) {
         if (isVerticalEventSegment(verticalSegment)) {
           created.push(pendingFromSegment(verticalSegment, createVerticalEvent));
@@ -159,6 +324,7 @@ export function createComfortEventDetector({ findSpeedMetersPerSecond = () => nu
       }
 
       previousSample = sample;
+      previousVehicle = vehicle;
 
       // Finalize in detection order so streaming and batch detection emit the
       // same sequence of events.
@@ -193,6 +359,7 @@ export function createComfortEventDetector({ findSpeedMetersPerSecond = () => nu
       turnSegment = null;
       verticalSegment = null;
       previousSample = null;
+      previousVehicle = null;
       ring.length = 0;
       return finalized;
     },
@@ -356,8 +523,10 @@ export function countEventMotionDetailSamples(event) {
   );
 }
 
-function appendSample(ring, segment, previousSample, sample, axis, value, comparePeak) {
-  const jerk = calculateJerk(previousSample, sample, axis, value);
+// `previous` is `{ sample, vehicle }` for the prior reading (or null);
+// `axis` names the vehicle-frame axis that `value` came from.
+function appendSample(ring, segment, previous, sample, axis, value, comparePeak) {
+  const jerk = calculateJerk(previous, sample, axis, value);
   const peak = segment ? comparePeak(segment.peak, value) : value;
   const peakUpdated = !segment || peak === value;
   const peakJerk = updatePeakJerk(segment?.peakJerk, jerk);
@@ -584,9 +753,9 @@ function createRoughRoadEvent(segment, findSpeed) {
   };
 }
 
-function calculateJerk(previousSample, sample, axis, value) {
-  const previousValue = previousSample?.acceleration?.[axis];
-  const elapsedSeconds = (sample?.timestamp - previousSample?.timestamp) / 1000;
+function calculateJerk(previous, sample, axis, value) {
+  const previousValue = previous?.vehicle?.[axis];
+  const elapsedSeconds = (sample?.timestamp - previous?.sample?.timestamp) / 1000;
 
   if (!Number.isFinite(previousValue) || !Number.isFinite(value) || elapsedSeconds <= 0) {
     return null;
@@ -603,9 +772,9 @@ function updatePeakJerk(currentPeakJerk, jerk) {
   return Number.isFinite(currentPeakJerk) ? strongestAbs(currentPeakJerk, jerk) : jerk;
 }
 
-function detectAbruptLateralVariation(previousSample, sample) {
-  const previousLateral = previousSample?.acceleration?.x;
-  const lateral = sample?.acceleration?.x;
+function detectAbruptLateralVariation(previous, sample, lateral) {
+  const previousSample = previous?.sample;
+  const previousLateral = previous?.vehicle?.lateral;
   const elapsedSeconds = (sample?.timestamp - previousSample?.timestamp) / 1000;
 
   if (!Number.isFinite(previousLateral) || !Number.isFinite(lateral) || elapsedSeconds <= 0) {
