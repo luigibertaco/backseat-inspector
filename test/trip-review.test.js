@@ -11,6 +11,7 @@ import {
   createTripReviewFromFormData,
 } from "../src/trip-review.js";
 import { compactTripFromMotionFixture } from "./support/compact-trip.js";
+import { heldMotion } from "./support/motion-fixtures.js";
 
 test("Trip Review stores Event Labels and optional notes for detected Comfort Events", () => {
   const report = createComfortReport(finishedTripWithEvents());
@@ -40,8 +41,8 @@ test("Trip Review stores Event Labels and optional notes for detected Comfort Ev
   assert.deepEqual(review.eventLabels[0], {
     eventId: report.comfortEvents[0].eventId,
     eventType: "hard-braking",
-    eventStartedAtMs: 250,
-    eventEndedAtMs: 250,
+    eventStartedAtMs: 600,
+    eventEndedAtMs: 1050,
     label: "correct",
     note: "Felt exactly like the report described.",
   });
@@ -144,8 +145,7 @@ function finishedTripWithEvents() {
     streams: {
       motion: [
         { timestamp: 0, acceleration: { x: 0, y: 0, z: 0.1 } },
-        { timestamp: 250, acceleration: { x: 0, y: -3.2, z: 0.1 } },
-        { timestamp: 500, acceleration: { x: 0, y: -0.2, z: 0.1 } },
+        ...heldMotion(250, 1_100, { y: -3.2, z: 0.1 }),
         { timestamp: 1250, acceleration: { x: 0, y: 0, z: 1.8 } },
         { timestamp: 1500, acceleration: { x: 0, y: 0, z: -1.9 } },
         { timestamp: 1750, acceleration: { x: 0, y: 0, z: 2.1 } },

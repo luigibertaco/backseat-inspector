@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { createTripDatasetExportJson } from "../src/trip-export.js";
 import { compactTripFromMotionFixture } from "./support/compact-trip.js";
+import { heldMotion } from "./support/motion-fixtures.js";
 
 test("Trip dataset export JSON preserves stored schema 2 Trip data and derived Comfort Report data deterministically", () => {
   const trip = compactTripFromMotionFixture({
@@ -33,8 +34,8 @@ test("Trip dataset export JSON preserves stored schema 2 Trip data and derived C
     streams: {
       motion: [
         { timestamp: 0, acceleration: { x: 0, y: 0, z: 0 } },
-        { timestamp: 500, acceleration: { x: 0, y: -3.2, z: 0 } },
-        { timestamp: 1000, acceleration: { x: 0, y: -0.2, z: 0 } },
+        ...heldMotion(500, 2_000, { y: -3.2 }),
+        { timestamp: 2000, acceleration: { x: 0, y: -0.2, z: 0 } },
       ],
       gps: [
         {
@@ -87,7 +88,7 @@ test("Trip dataset export JSON preserves stored schema 2 Trip data and derived C
   assert.equal(exported.comfortEvents[0].type, "hard-braking");
   assert.deepEqual(exported.confidenceMarkers, trip.confidenceMarkers);
   assert.equal(exported.comfortReport.tripId, "trip-export");
-  assert.equal(exported.comfortReport.rawView.capturedData.motionSamplesObserved, 3);
+  assert.equal(exported.comfortReport.rawView.capturedData.motionSamplesObserved, 32);
   assert.equal(exported.comfortReport.rawView.capturedData.eventSamplesKept, 0);
   assert.equal(exported.comfortReport.rawView.capturedData.gpsSampleCount, 2);
   assert.deepEqual(exported.tripReview, trip.tripReview);

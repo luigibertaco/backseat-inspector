@@ -1,10 +1,9 @@
+import { COMFORT_EVENT_ALGORITHM } from "./comfort-events.js";
 import { createComfortReport } from "./comfort-report.js";
 import { createMotionSummary } from "./motion-summary.js";
 import { TRIP_SCHEMA_VERSION } from "./trip-recorder.js";
 
-const DEFAULT_ALGORITHM_VERSION = "comfort-v1";
-
-export function createTripDatasetExport(trip, { algorithmVersion = DEFAULT_ALGORITHM_VERSION } = {}) {
+export function createTripDatasetExport(trip, { algorithmVersion = COMFORT_EVENT_ALGORITHM.version } = {}) {
   if (trip?.status !== "finished") {
     throw new Error("Trip dataset export requires a finished Trip.");
   }

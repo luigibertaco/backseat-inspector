@@ -320,11 +320,16 @@ test("Event Motion Detail keeps full normalized pre, during, and post readings",
   const motion = brakingMotion(T0);
   const [event] = detectComfortEvents(motion);
   const detail = event.motionDetail;
-  const contributing = motion.filter((sample) => sample.acceleration.y <= -2.7);
+  // Contributing readings are those whose filtered value was past the
+  // threshold: every reading from the event's start to its end.
+  const contributing = motion.filter(
+    (sample) => sample.timestamp >= event.startedAtMs && sample.timestamp <= event.endedAtMs,
+  );
   const firstTs = contributing[0].timestamp;
   const lastTs = contributing.at(-1).timestamp;
 
   assert.equal(event.type, "hard-braking");
+  assert.ok(contributing.length >= 20, `${contributing.length} contributing readings`);
   assert.equal(event.metrics.sampleCount, contributing.length);
   assert.equal(detail.sampleCount, contributing.length);
   assert.deepEqual(detail.windowMs, { pre: 500, post: 500 });
@@ -358,54 +363,62 @@ test("Event Motion Detail keeps full normalized pre, during, and post readings",
 });
 
 test("long events keep representative bounded detail: start, end, peak acceleration, peak jerk, evenly spaced", () => {
-  const count = 400;
-  const peakIndex = 137;
-  const jerkIndex = 290;
-  const turn = Array.from({ length: count }, (_, index) => {
-    let x = 2.5 + (index % 7) * 0.01;
-
-    if (index === 0) {
-      x = 2.3; // gentle entry so no abrupt lateral variation is detected
-    } else if (index === peakIndex) {
-      x = 4.0;
-    } else if (index === jerkIndex) {
-      x = 2.25;
-    } else if (index === jerkIndex + 1) {
-      x = 3.95; // largest step between consecutive readings
-    } else if (index === count - 1) {
-      x = 2.3;
+  // A 100 Hz turn (offsets in ms from its start): a gentle 1 s entry ramp, a
+  // 600 ms 4.0 m/s² plateau whose last reading is the filtered peak, a
+  // 2.25 -> 3.95 m/s² step whose windowed jerk peaks 150 ms after it, and a
+  // gentle 1 s exit ramp. The plateau and step last long enough to survive
+  // the low-pass filter (comfort-v2), unlike single-reading spikes.
+  const lateralAt = (offset) => {
+    if (offset < 1_000) {
+      return 0.05 + (2.45 * offset) / 1_000;
     }
-
-    return motionSample(T0 + 1_000 + index * 10, { x });
-  });
-  const motion = [
-    ...quietMotion(T0, 20),
-    motionSample(T0 + 990, { x: 1.2 }),
-    ...turn,
-    motionSample(T0 + 1_000 + count * 10, { x: 1.2 }),
-    ...quietMotion(T0 + 1_010 + count * 10, 20),
-  ];
+    if (offset >= 5_000) {
+      return Math.max(0.05, 2.5 - (2.45 * (offset - 5_000)) / 1_000);
+    }
+    if (offset >= 2_000 && offset < 2_600) {
+      return 4.0;
+    }
+    if (offset >= 3_500 && offset < 3_800) {
+      return 2.25;
+    }
+    if (offset >= 3_800 && offset < 4_000) {
+      return 3.95;
+    }
+    return 2.5 + ((offset / 10) % 7) * 0.01;
+  };
+  const turn = Array.from({ length: 700 }, (_, index) =>
+    motionSample(T0 + 1_000 + index * 10, { x: lateralAt(index * 10) }, 10),
+  );
+  const motion = [...quietMotion(T0, 20), ...turn, ...quietMotion(T0 + 8_000, 20)];
   const [event] = detectComfortEvents(motion);
   const during = event.motionDetail.during;
   const timestamps = during.map((sample) => sample.timestamp);
+  const contributing = turn.filter(
+    (sample) => sample.timestamp >= event.startedAtMs && sample.timestamp <= event.endedAtMs,
+  );
+  const atOffset = (offset) => T0 + 1_000 + offset;
 
   assert.equal(event.type, "uncomfortable-turn");
-  assert.equal(event.metrics.sampleCount, count);
-  assert.equal(event.metrics.peakMetersPerSecondSquared, 4);
-  assert.equal(event.metrics.peakJerkMetersPerSecondCubed, 170);
-  assert.equal(event.motionDetail.sampleCount, count);
+  assert.ok(contributing.length > 400, `${contributing.length} contributing readings`);
+  assert.equal(event.metrics.sampleCount, contributing.length);
+  // Filtered peak: 2.5 + 1.5 * (1 - e^-2) at the end of the plateau.
+  assert.equal(event.metrics.peakMetersPerSecondSquared, 3.8);
+  // Windowed jerk of the filtered step: about 1.6 m/s² (the filter has not
+  // fully settled at 2.25) * (1 - e^-0.5) / 0.15 s.
+  assert.equal(event.metrics.peakJerkMetersPerSecondCubed, 4.1);
+  assert.equal(event.motionDetail.sampleCount, contributing.length);
   assert.equal(during.length, EVENT_MOTION_DETAIL_LIMITS.duringSampleCap);
   assert.equal(event.motionDetail.counts.during, during.length);
   assert.deepEqual(event.motionDetail.reductionReasons, [SAMPLE_CAP_REDUCTION]);
-  assert.ok(timestamps.includes(turn[0].timestamp), "start");
-  assert.ok(timestamps.includes(turn.at(-1).timestamp), "end");
-  assert.ok(timestamps.includes(turn[peakIndex].timestamp), "peak acceleration");
-  assert.ok(timestamps.includes(turn[jerkIndex + 1].timestamp), "peak jerk");
+  assert.ok(timestamps.includes(contributing[0].timestamp), "start");
+  assert.ok(timestamps.includes(contributing.at(-1).timestamp), "end");
+  assert.ok(timestamps.includes(atOffset(2_590)), "peak acceleration");
+  assert.ok(timestamps.includes(atOffset(3_940)), "peak jerk");
   assert.deepEqual(timestamps, [...timestamps].sort((a, b) => a - b));
 
   // Evenly spaced: no gap between retained readings is wildly larger than average.
   const gaps = timestamps.slice(1).map((value, index) => value - timestamps[index]);
-  const averageGap = (turn.at(-1).timestamp - turn[0].timestamp) / (during.length - 1);
+  const averageGap = (contributing.at(-1).timestamp - contributing[0].timestamp) / (during.length - 1);
   assert.ok(Math.max(...gaps) <= averageGap * 2.5, `max gap ${Math.max(...gaps)}`);
 });
 
@@ -426,11 +439,15 @@ test("long rough-road segments keep complete metrics while retained detail stays
 
   assert.equal(events.length, 1);
   assert.equal(event.type, "rough-road-segment");
-  assert.equal(event.metrics.sampleCount, rough.length);
-  assert.equal(event.startedAtMs, rough[0].timestamp);
-  assert.equal(event.endedAtMs, rough.at(-1).timestamp);
-  assert.equal(event.metrics.peakAbsMetersPerSecondSquared, 2.4);
-  assert.equal(event.motionDetail.sampleCount, rough.length);
+  // The filtered vibration crosses zero between peaks, so only the readings
+  // past the rough-road threshold contribute; one segment still spans the
+  // whole stretch because the quiet crossings are bridged.
+  assert.ok(event.metrics.sampleCount > rough.length * 0.6, `${event.metrics.sampleCount} contributing`);
+  assert.ok(event.metrics.sampleCount < rough.length);
+  assert.ok(event.startedAtMs - rough[0].timestamp <= 100);
+  assert.ok(rough.at(-1).timestamp - event.endedAtMs <= 250);
+  assert.equal(event.metrics.peakAbsMetersPerSecondSquared, 2.2);
+  assert.equal(event.motionDetail.sampleCount, event.metrics.sampleCount);
   assert.ok(event.motionDetail.counts.during <= EVENT_MOTION_DETAIL_LIMITS.duringSampleCap);
   assert.ok(
     event.motionDetail.counts.pre + event.motionDetail.counts.during + event.motionDetail.counts.post <=
@@ -454,16 +471,18 @@ test("finishing force-finalizes pending events and notes post-window-incomplete 
     mountingMode: "horizontal-console",
     calibration: { placement: { gravity: { x: 0, y: 0, z: 9.81 } } },
   });
-  // A braking event that has ended but whose post window has not elapsed, and
-  // a turn that is still open when the Trip finishes.
-  await recordAll(recorder, [
+  // Braking into a turn: the braking has ended but its post window has not
+  // elapsed, and the turn is still open when the Trip finishes. Both last
+  // longer than their minimum durations.
+  const motion = [
     ...quietMotion(T0, 10),
-    motionSample(T0 + 500, { y: -3.1 }),
-    motionSample(T0 + 550, { y: -3.3 }),
-    motionSample(T0 + 600, { y: -0.1 }),
-    motionSample(T0 + 650, { x: 2.3 }),
-    motionSample(T0 + 700, { x: 2.8 }),
-  ]);
+    ...heldMotion(T0 + 500, 4, { y: -3.5 }),
+    ...heldMotion(T0 + 700, 4, { x: 1.0, y: -3.5 }),
+    ...heldMotion(T0 + 900, 4, { x: 2.0, y: -3.5 }),
+    ...heldMotion(T0 + 1_100, 12, { x: 2.9, y: -3.5 }),
+    ...heldMotion(T0 + 1_700, 6, { x: 2.9, y: -0.1 }),
+  ];
+  await recordAll(recorder, motion);
 
   assert.deepEqual(recorder.snapshot().comfortEvents, []);
 
@@ -473,10 +492,15 @@ test("finishing force-finalizes pending events and notes post-window-incomplete 
   assert.deepEqual(finished.comfortEvents.map((event) => event.type), ["hard-braking", "uncomfortable-turn"]);
   assert.deepEqual(finished.comfortEvents.map((event) => event.eventId), ["trip-cut-ce-1", "trip-cut-ce-2"]);
   assert.deepEqual(braking.motionDetail.notes, [POST_WINDOW_INCOMPLETE_NOTE]);
-  assert.equal(braking.motionDetail.counts.post, 3);
+  assert.equal(
+    braking.motionDetail.counts.post,
+    motion.filter((sample) => sample.timestamp > braking.endedAtMs).length,
+  );
+  assert.ok(braking.motionDetail.counts.post > 0 && braking.motionDetail.counts.post < 10);
   assert.deepEqual(turn.motionDetail.notes, [POST_WINDOW_INCOMPLETE_NOTE]);
   assert.equal(turn.motionDetail.counts.post, 0);
-  assert.equal(turn.metrics.sampleCount, 2);
+  assert.equal(turn.endedAtMs, motion.at(-1).timestamp);
+  assert.equal(turn.metrics.sampleCount, motion.filter((sample) => sample.timestamp >= turn.startedAtMs).length);
   assert.deepEqual(finished.confidenceMarkers, []);
   assert.deepEqual((await store.loadTrip("trip-cut")).comfortEvents, finished.comfortEvents);
 });
@@ -506,7 +530,13 @@ test("a long no-event Trip holds only the pre-event ring buffer and retains noth
 
   assert.equal(trip.comfortEvents.length, 1);
   assert.equal(trip.motionSummary.observedCount, motion.length);
-  assert.equal(trip.motionSummary.retainedEventSampleCount, 10 + 6 + 10);
+  // Full 500 ms pre and post windows (10 readings each) plus the readings
+  // during the braking event.
+  assert.equal(
+    trip.motionSummary.retainedEventSampleCount,
+    10 + trip.comfortEvents[0].motionDetail.counts.during + 10,
+  );
+  assert.equal(trip.comfortEvents[0].motionDetail.counts.during, trip.comfortEvents[0].metrics.sampleCount);
 });
 
 test("Event Motion Detail stays out of the Comfort Report UI but is included in the export", async () => {
@@ -565,40 +595,56 @@ function quietMotion(start, count, step = STEP_MS) {
   return Array.from({ length: count }, (_, index) => motionSample(start + index * step, {}, step));
 }
 
+// comfort-v2 detection runs on low-pass filtered signals with minimum
+// durations, so fixture events are held long enough (1.5 s of braking,
+// acceleration, and turning; a 150 ms impact; a 2 Hz rough-road vibration)
+// rather than relying on one or two readings past a threshold.
 function brakingMotion(start) {
-  const values = [-2.9, -3.2, -3.6, -3.4, -3.0, -2.8];
-
   return [
     ...quietMotion(start, 20),
-    ...values.map((y, index) => motionSample(start + 1_000 + index * STEP_MS, { y })),
-    ...quietMotion(start + 1_000 + values.length * STEP_MS, 20),
+    ...heldMotion(start + 1_000, 30, { y: -3.4 }),
+    ...quietMotion(start + 2_500, 20),
   ];
 }
 
-function verticalImpactMotion(start) {
-  return [...quietMotion(start - 1_000, 20), motionSample(start, { z: 3.9 }), ...quietMotion(start + STEP_MS, 20)];
+function heldMotion(start, count, acceleration) {
+  return Array.from({ length: count }, (_, index) => motionSample(start + index * STEP_MS, acceleration));
 }
 
+function verticalImpactMotion(start) {
+  return [...quietMotion(start - 1_000, 20), ...heldMotion(start, 3, { z: 3.9 }), ...quietMotion(start + 150, 20)];
+}
+
+// A square-wave vertical vibration (250 ms half periods, ±2.2 m/s²).
 function roughRoadMotion(start, count, step = STEP_MS) {
   return Array.from({ length: count }, (_, index) =>
-    motionSample(start + index * step, { z: index % 2 === 0 ? 1.8 + (index === 4 ? 0.6 : 0) : -1.9 }, step),
+    motionSample(start + index * step, { z: Math.floor((index * step) / 250) % 2 === 0 ? 2.2 : -2.2 }, step),
   );
+}
+
+// A turn entered and left in steps (no abrupt lateral variation).
+function turnMotion(start) {
+  return [
+    ...heldMotion(start, 4, { x: 1.0 }),
+    ...heldMotion(start + 200, 4, { x: 2.0 }),
+    ...heldMotion(start + 400, 30, { x: 2.8 }),
+    ...heldMotion(start + 1_900, 4, { x: 1.3 }),
+  ];
 }
 
 function mixedEventMotion() {
   return [
-    ...brakingMotion(T0),
-    ...[2.9, 3.3, 3.0].map((y, index) => motionSample(T0 + 4_000 + index * STEP_MS, { y })),
-    ...quietMotion(T0 + 4_150, 20),
-    ...[2.4, 2.9, 2.6].map((x, index) => motionSample(T0 + 6_000 + index * STEP_MS, { x })),
-    motionSample(T0 + 6_150, { x: 1.3 }),
-    ...quietMotion(T0 + 6_200, 20),
-    motionSample(T0 + 8_000, { x: 1.4 }),
-    motionSample(T0 + 8_250, { x: -1.5 }),
-    ...quietMotion(T0 + 8_500, 20),
-    ...verticalImpactMotion(T0 + 11_000),
-    ...roughRoadMotion(T0 + 14_000, 30),
-    ...quietMotion(T0 + 15_500, 20),
+    ...brakingMotion(T0), // T0 .. T0 + 3.45 s
+    ...heldMotion(T0 + 4_000, 30, { y: 3.1 }),
+    ...quietMotion(T0 + 5_500, 20),
+    ...turnMotion(T0 + 7_000),
+    ...quietMotion(T0 + 9_100, 20),
+    ...heldMotion(T0 + 10_500, 10, { x: 1.4 }),
+    ...heldMotion(T0 + 11_000, 10, { x: -1.5 }),
+    ...quietMotion(T0 + 11_500, 20),
+    ...verticalImpactMotion(T0 + 14_000), // T0 + 13 s .. T0 + 15.1 s
+    ...roughRoadMotion(T0 + 16_000, 30),
+    ...quietMotion(T0 + 17_500, 20),
   ];
 }
 
@@ -606,10 +652,10 @@ function gpsSample(timestamp, speedMetersPerSecond) {
   return { timestamp, latitude: 0, longitude: 0, speedMetersPerSecond, accuracyMeters: 8 };
 }
 
-// GPS near the vertical impact (T0 + 11 s) and both ends of the rough road
-// (T0 + 14 s .. T0 + 15.45 s); the far-away fix at T0 gives them no context.
+// GPS near the vertical impact (T0 + 14 s) and both ends of the rough road
+// (T0 + 16 s .. T0 + 17.45 s); the far-away fix at T0 gives them no context.
 function mixedEventGps() {
-  return [gpsSample(T0, 12), gpsSample(T0 + 11_000, 13), gpsSample(T0 + 14_000, 11), gpsSample(T0 + 15_500, 9)];
+  return [gpsSample(T0, 12), gpsSample(T0 + 14_000, 13), gpsSample(T0 + 16_000, 11), gpsSample(T0 + 17_500, 9)];
 }
 
 function storedEvent(eventId) {

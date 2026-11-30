@@ -49,6 +49,7 @@ The Comfort Report should separate Passenger Comfort from Driver Control. For ex
 - Mounting mode selection for fixed mount or horizontal console placement.
 - Calibration while stopped, including stability and levelness checks.
 - Vehicle-frame detection: calibration gravity gives "up" and the mounting mode gives "forward" (fixed mount: out of the back of the phone; horizontal console: toward the top of the phone), so braking, turns, and bumps are read on vehicle axes whatever the phone's orientation. Without calibration the axes are estimated from the first second of readings and the Trip gets a `vehicle-frame-estimated` Confidence Marker.
+- Sample-rate independent Comfort Event detection (algorithm version `comfort-v2`): vehicle-frame acceleration is low-pass filtered by timestamp before threshold checks, braking/acceleration/turns need a minimum duration, and jerk is measured across a time window. All thresholds and filter constants live in `COMFORT_EVENT_ALGORITHM` (`src/comfort-events.js`); reported peaks are filtered values, while Event Motion Detail keeps the raw readings.
 - Best-effort screen wake lock support with visible status.
 - Compact local persistence during recording: full GPS samples, captured motion summaries, and Comfort Events, without a full raw motion stream.
 - Interrupted-trip recovery.

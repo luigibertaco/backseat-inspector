@@ -124,7 +124,7 @@ for (const placement of [
     assert.equal(events[0].metrics.axis, "longitudinal");
     assert.equal(events[0].metrics.peakMetersPerSecondSquared, -3.6);
     // Event Motion Detail keeps the device-frame readings as raw evidence.
-    const peakReading = events[0].motionDetail.during.find((sample) => sample.timestamp === T0 + 1_100);
+    const peakReading = events[0].motionDetail.during.find((sample) => sample.timestamp === T0 + 2_000);
     assert.deepEqual(peakReading.acceleration, deviceVector(placement, { longitudinal: -3.6 }));
   });
 
@@ -140,9 +140,12 @@ for (const placement of [
 test("portrait fixed mount braking is pure device +z deceleration", () => {
   const motion = [
     ...quiet(PORTRAIT_MOUNT_GRAVITY, T0, 20),
-    reading(PORTRAIT_MOUNT_GRAVITY, T0 + 1_000, { x: 0, y: 0, z: 3.1 }),
-    reading(PORTRAIT_MOUNT_GRAVITY, T0 + 1_050, { x: 0, y: 0, z: 3.4 }),
-    ...quiet(PORTRAIT_MOUNT_GRAVITY, T0 + 1_100, 20),
+    // Held for 1.5 s so the filtered signal passes the threshold for longer
+    // than the minimum braking duration (comfort-v2).
+    ...Array.from({ length: 30 }, (_, index) =>
+      reading(PORTRAIT_MOUNT_GRAVITY, T0 + 1_000 + index * STEP_MS, { x: 0, y: 0, z: 3.4 }),
+    ),
+    ...quiet(PORTRAIT_MOUNT_GRAVITY, T0 + 2_500, 20),
   ];
   const events = detectComfortEvents(
     calibratedTrip({ mountingMode: "fixed-mount", gravity: PORTRAIT_MOUNT_GRAVITY }, motion),
@@ -305,26 +308,30 @@ function quiet(gravity, start, count) {
   );
 }
 
+// 1.5 s of -3.6 m/s² braking: long enough for the low-pass filtered signal to
+// settle and pass the minimum braking duration (comfort-v2).
 function brakingMotion(gravity, mountingMode, start = T0) {
   const placement = { gravity, mountingMode };
-  const values = [-2.9, -3.2, -3.6, -3.4, -3.0, -2.8];
 
   return [
     ...quiet(gravity, start, 20),
-    ...values.map((longitudinal, index) =>
-      reading(gravity, start + 1_000 + index * STEP_MS, deviceVector(placement, { longitudinal })),
+    ...Array.from({ length: 30 }, (_, index) =>
+      reading(gravity, start + 1_000 + index * STEP_MS, deviceVector(placement, { longitudinal: -3.6 })),
     ),
-    ...quiet(gravity, start + 1_000 + values.length * STEP_MS, 20),
+    ...quiet(gravity, start + 2_500, 20),
   ];
 }
 
+// A 150 ms 4.4 m/s² bump; the light vertical filter reports a 4.2 m/s² peak.
 function bumpMotion(gravity, mountingMode, start = T0) {
   const placement = { gravity, mountingMode };
 
   return [
     ...quiet(gravity, start, 20),
-    reading(gravity, start + 1_000, deviceVector(placement, { vertical: 4.2 })),
-    ...quiet(gravity, start + 1_050, 20),
+    ...Array.from({ length: 3 }, (_, index) =>
+      reading(gravity, start + 1_000 + index * STEP_MS, deviceVector(placement, { vertical: 4.4 })),
+    ),
+    ...quiet(gravity, start + 1_150, 20),
   ];
 }
 

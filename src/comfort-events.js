@@ -5,16 +5,92 @@ import {
   isUsableGravity,
 } from "./vehicle-frame.js";
 
-const HARD_BRAKING_THRESHOLD = -2.7;
-const STRONG_ACCELERATION_THRESHOLD = 2.7;
-const UNCOMFORTABLE_TURN_THRESHOLD = 2.2;
-const ABRUPT_LATERAL_DELTA_THRESHOLD = 2.4;
-const ABRUPT_LATERAL_JERK_THRESHOLD = 9;
-const VERTICAL_IMPACT_THRESHOLD = 3.5;
-const ROUGH_ROAD_VERTICAL_THRESHOLD = 1.5;
-const ROUGH_ROAD_MIN_SAMPLE_COUNT = 4;
-const ROUGH_ROAD_MIN_DURATION_MS = 750;
-const ROUGH_ROAD_SPEED_REDUCTION_THRESHOLD = 1;
+/**
+ * Every Comfort Event detection threshold and signal-conditioning constant,
+ * exported together with the algorithm version that Trip exports carry. Any
+ * change to these values that can change detected events bumps `version`.
+ *
+ * Detection runs on low-pass filtered vehicle-frame acceleration: a
+ * first-order exponential filter driven by reading timestamps,
+ * `alpha = 1 - exp(-dt / timeConstantMs)`, so the result does not depend on
+ * the sensor sample rate. Each signal family has its own time constant:
+ * sustained longitudinal/lateral events use a heavier filter, abrupt lateral
+ * variation a lighter one, and vertical a very light one so short impacts
+ * survive. A gap longer than `resetGapMs` (or a reading whose timestamp does
+ * not advance) never feeds the filter across the discontinuity: after a gap
+ * the filter restarts from the next reading and open segments are closed.
+ *
+ * Hard braking, strong acceleration, and uncomfortable turns must stay past
+ * their threshold for at least `minDurationMs` (first to last contributing
+ * reading); shorter segments are dropped with their Event Motion Detail.
+ *
+ * Jerk is the slope of the filtered signal across `jerkWindowMs` (value now
+ * minus the value interpolated `jerkWindowMs` earlier), never the difference
+ * of adjacent readings, so it is also sample-rate independent.
+ *
+ * Abrupt lateral variation (comfort-v2 re-tune): the change of the lightly
+ * filtered lateral signal across `deltaWindowMs` must reach
+ * `deltaThresholdMetersPerSecondSquared`, and the strongest windowed jerk in
+ * the same direction within that window must reach
+ * `jerkThresholdMetersPerSecondCubed`. The thresholds keep their comfort-v1
+ * values (2.4 m/s², 9 m/s³); only the adjacent-sample delta and jerk became
+ * windowed. A side-to-side swing of about 2.5 m/s² or more within roughly
+ * 150 ms still qualifies; the same change spread over a slower ramp does not.
+ *
+ * Vertical readings above the rough-road threshold that are separated by at
+ * most `bridgeGapMs` of quieter readings belong to one vertical segment,
+ * because a filtered vibration crosses zero between its peaks.
+ */
+export const COMFORT_EVENT_ALGORITHM = deepFreeze({
+  version: "comfort-v2",
+  filter: {
+    sustainedTimeConstantMs: 300,
+    abruptLateralTimeConstantMs: 100,
+    verticalTimeConstantMs: 50,
+    resetGapMs: 1000,
+  },
+  jerkWindowMs: 150,
+  hardBraking: {
+    thresholdMetersPerSecondSquared: -2.7,
+    minDurationMs: 400,
+  },
+  strongAcceleration: {
+    thresholdMetersPerSecondSquared: 2.7,
+    minDurationMs: 400,
+  },
+  uncomfortableTurn: {
+    thresholdMetersPerSecondSquared: 2.2,
+    minDurationMs: 500,
+  },
+  abruptLateralVariation: {
+    deltaWindowMs: 300,
+    deltaThresholdMetersPerSecondSquared: 2.4,
+    jerkThresholdMetersPerSecondCubed: 9,
+  },
+  verticalImpact: {
+    thresholdMetersPerSecondSquared: 3.5,
+  },
+  roughRoad: {
+    thresholdMetersPerSecondSquared: 1.5,
+    minSampleCount: 4,
+    minDurationMs: 750,
+    bridgeGapMs: 250,
+    speedReductionThresholdMetersPerSecond: 1,
+  },
+});
+
+const {
+  filter: FILTER,
+  jerkWindowMs: JERK_WINDOW_MS,
+  hardBraking: HARD_BRAKING,
+  strongAcceleration: STRONG_ACCELERATION,
+  uncomfortableTurn: UNCOMFORTABLE_TURN,
+  abruptLateralVariation: ABRUPT_LATERAL,
+  verticalImpact: VERTICAL_IMPACT,
+  roughRoad: ROUGH_ROAD,
+} = COMFORT_EVENT_ALGORITHM;
+// Filtered history only needs to reach back across the longest window.
+const FILTER_HISTORY_MS = Math.max(JERK_WINDOW_MS, ABRUPT_LATERAL.deltaWindowMs);
 
 // Event Motion Detail limits. Pre/post windows are measured from the first and
 // last samples that contributed to the event; during-event detail is capped
@@ -222,6 +298,12 @@ function estimateGravity(samples) {
  * console (device y, x, z). Trips use createTripComfortEventDetector, which
  * supplies the Trip's vehicle frame.
  *
+ * Thresholds are checked on the low-pass filtered vehicle-frame signal and
+ * jerk is measured across a time window (see COMFORT_EVENT_ALGORITHM), so
+ * reported peaks are filtered values. Sustained events shorter than their
+ * minimum duration are dropped together with their retained detail. Event
+ * Motion Detail keeps the device-frame readings unfiltered as raw evidence.
+ *
  * `push(sample)` consumes one normalized motion reading and returns the
  * Comfort Events that finalized because of it (usually none). An event
  * finalizes once its post-event window has elapsed, so it can carry Event
@@ -230,8 +312,10 @@ function estimateGravity(samples) {
  * `post-window-incomplete` where the post-event window was cut short.
  *
  * Readings that never become part of a finalized event are dropped: only a
- * small pre-event ring buffer and the detail for open or pending events is
- * held in memory.
+ * small pre-event ring buffer, a short filtered-value history (numbers only),
+ * and the detail for open or pending events is held in memory. Readings
+ * without a finite timestamp, or whose timestamp does not advance, are not
+ * used for detection.
  */
 export function createComfortEventDetector({
   findSpeedMetersPerSecond = () => null,
@@ -239,12 +323,12 @@ export function createComfortEventDetector({
 } = {}) {
   const ring = [];
   const pending = [];
-  let previousSample = null;
-  // Vehicle-frame acceleration of previousSample, for jerk.
-  let previousVehicle = null;
+  const signal = createFilteredSignal();
+  let lastTimestamp = null;
   let brakingSegment = null;
   let accelerationSegment = null;
   let turnSegment = null;
+  let abruptLateralSegment = null;
   let verticalSegment = null;
 
   return {
@@ -257,59 +341,86 @@ export function createComfortEventDetector({
         observePostSample(pendingEvent, sample);
       }
 
-      const created = [];
-      // All detection runs on vehicle-frame values; Event Motion Detail keeps
-      // the device-frame readings as raw evidence.
-      const vehicle = toVehicle(sample.acceleration ?? null);
-      const { longitudinal, lateral, vertical } = vehicle;
-      const previous = previousSample ? { sample: previousSample, vehicle: previousVehicle } : null;
+      const timestamp = sample.timestamp;
 
-      if (previousSample) {
-        const abruptLateralEvent = detectAbruptLateralVariation(previous, sample, lateral);
-
-        if (abruptLateralEvent) {
-          created.push(
-            createPendingEvent({
-              build: () => abruptLateralEvent,
-              pre: snapshotPreWindow(ring, previousSample),
-              duringSamples: [previousSample, sample],
-              duringReduced: false,
-              sampleCount: 2,
-              lastSample: sample,
-            }),
-          );
-        }
+      if (!Number.isFinite(timestamp) || (lastTimestamp !== null && timestamp <= lastTimestamp)) {
+        return drainFinalized();
       }
 
-      if (Number.isFinite(longitudinal) && longitudinal <= HARD_BRAKING_THRESHOLD) {
-        brakingSegment = appendSample(ring, brakingSegment, previous, sample, "longitudinal", longitudinal, Math.min);
+      const created = [];
+
+      if (lastTimestamp !== null && timestamp - lastTimestamp > FILTER.resetGapMs) {
+        // Never filter or extend a segment across a recording gap.
+        closeOpenSegments(created);
+        signal.reset();
+      }
+
+      lastTimestamp = timestamp;
+
+      // All detection runs on filtered vehicle-frame values; Event Motion
+      // Detail keeps the device-frame readings as raw evidence.
+      const filtered = signal.update(timestamp, toVehicle(sample.acceleration ?? null));
+      const longitudinalJerk = signal.slope("longitudinal", JERK_WINDOW_MS);
+      const lateralJerk = signal.slope("lateral", JERK_WINDOW_MS);
+      const verticalJerk = signal.slope("vertical", JERK_WINDOW_MS);
+      const abruptLateralDelta = signal.delta("abruptLateral", ABRUPT_LATERAL.deltaWindowMs);
+      const abruptLateralJerk = signal.strongestSlopeWithin(
+        "abruptLateral",
+        JERK_WINDOW_MS,
+        ABRUPT_LATERAL.deltaWindowMs,
+        Math.sign(abruptLateralDelta),
+      );
+
+      if (
+        Number.isFinite(abruptLateralDelta) &&
+        Number.isFinite(abruptLateralJerk) &&
+        Math.abs(abruptLateralDelta) >= ABRUPT_LATERAL.deltaThresholdMetersPerSecondSquared &&
+        Math.abs(abruptLateralJerk) >= ABRUPT_LATERAL.jerkThresholdMetersPerSecondCubed
+      ) {
+        abruptLateralSegment = appendSample(
+          ring,
+          abruptLateralSegment,
+          sample,
+          abruptLateralDelta,
+          abruptLateralJerk,
+          strongestAbs,
+        );
+      } else if (abruptLateralSegment) {
+        pushIfCreated(created, closeAbruptLateralSegment(abruptLateralSegment));
+        abruptLateralSegment = null;
+      }
+
+      const { longitudinal, lateral, vertical } = filtered;
+
+      if (Number.isFinite(longitudinal) && longitudinal <= HARD_BRAKING.thresholdMetersPerSecondSquared) {
+        brakingSegment = appendSample(ring, brakingSegment, sample, longitudinal, longitudinalJerk, Math.min);
       } else if (brakingSegment) {
-        created.push(pendingFromSegment(brakingSegment, createHardBrakingEvent));
+        pushIfCreated(created, closeBrakingSegment(brakingSegment));
         brakingSegment = null;
       }
 
-      if (Number.isFinite(longitudinal) && longitudinal >= STRONG_ACCELERATION_THRESHOLD) {
-        accelerationSegment = appendSample(ring, accelerationSegment, previous, sample, "longitudinal", longitudinal, Math.max);
+      if (Number.isFinite(longitudinal) && longitudinal >= STRONG_ACCELERATION.thresholdMetersPerSecondSquared) {
+        accelerationSegment = appendSample(ring, accelerationSegment, sample, longitudinal, longitudinalJerk, Math.max);
       } else if (accelerationSegment) {
-        created.push(pendingFromSegment(accelerationSegment, createStrongAccelerationEvent));
+        pushIfCreated(created, closeAccelerationSegment(accelerationSegment));
         accelerationSegment = null;
       }
 
-      if (Number.isFinite(lateral) && Math.abs(lateral) >= UNCOMFORTABLE_TURN_THRESHOLD) {
-        turnSegment = appendSample(ring, turnSegment, previous, sample, "lateral", lateral, strongestAbs);
+      if (Number.isFinite(lateral) && Math.abs(lateral) >= UNCOMFORTABLE_TURN.thresholdMetersPerSecondSquared) {
+        turnSegment = appendSample(ring, turnSegment, sample, lateral, lateralJerk, strongestAbs);
       } else if (turnSegment) {
-        created.push(pendingFromSegment(turnSegment, createUncomfortableTurnEvent));
+        pushIfCreated(created, closeTurnSegment(turnSegment));
         turnSegment = null;
       }
 
-      if (Number.isFinite(vertical) && Math.abs(vertical) >= ROUGH_ROAD_VERTICAL_THRESHOLD) {
-        verticalSegment = appendSample(ring, verticalSegment, previous, sample, "vertical", vertical, strongestAbs);
-      } else if (verticalSegment) {
-        if (isVerticalEventSegment(verticalSegment)) {
-          created.push(pendingFromSegment(verticalSegment, createVerticalEvent));
-        }
-
+      // A vertical segment survives quieter readings for up to bridgeGapMs.
+      if (verticalSegment && timestamp - verticalSegment.endedAtMs > ROUGH_ROAD.bridgeGapMs) {
+        pushIfCreated(created, closeVerticalSegment(verticalSegment, ring));
         verticalSegment = null;
+      }
+
+      if (Number.isFinite(vertical) && Math.abs(vertical) >= ROUGH_ROAD.thresholdMetersPerSecondSquared) {
+        verticalSegment = appendSample(ring, verticalSegment, sample, vertical, verticalJerk, strongestAbs);
       }
 
       for (const pendingEvent of created) {
@@ -323,50 +434,33 @@ export function createComfortEventDetector({
         ring.shift();
       }
 
-      previousSample = sample;
-      previousVehicle = vehicle;
-
-      // Finalize in detection order so streaming and batch detection emit the
-      // same sequence of events.
-      const finalized = [];
-
-      while (pending.length > 0 && pending[0].postComplete) {
-        finalized.push(finalizePendingEvent(pending.shift(), findSpeedMetersPerSecond));
-      }
-
-      return finalized;
+      return drainFinalized();
     },
     finish() {
-      if (brakingSegment) {
-        pending.push(pendingFromSegment(brakingSegment, createHardBrakingEvent));
-      }
-      if (accelerationSegment) {
-        pending.push(pendingFromSegment(accelerationSegment, createStrongAccelerationEvent));
-      }
-      if (turnSegment) {
-        pending.push(pendingFromSegment(turnSegment, createUncomfortableTurnEvent));
-      }
-      if (verticalSegment && isVerticalEventSegment(verticalSegment)) {
-        pending.push(pendingFromSegment(verticalSegment, createVerticalEvent));
-      }
+      const created = [];
+
+      closeOpenSegments(created);
+      pending.push(...created);
 
       const finalized = pending
         .splice(0, pending.length)
         .map((pendingEvent) => finalizePendingEvent(pendingEvent, findSpeedMetersPerSecond));
 
-      brakingSegment = null;
-      accelerationSegment = null;
-      turnSegment = null;
-      verticalSegment = null;
-      previousSample = null;
-      previousVehicle = null;
+      signal.reset();
+      lastTimestamp = null;
       ring.length = 0;
       return finalized;
     },
     // Motion readings currently held in memory (ring buffer, open segments,
     // and pending events). Exposed so tests can prove memory stays bounded.
     get bufferedSampleCount() {
-      const segments = [brakingSegment, accelerationSegment, turnSegment, verticalSegment].filter(Boolean);
+      const segments = [
+        abruptLateralSegment,
+        brakingSegment,
+        accelerationSegment,
+        turnSegment,
+        verticalSegment,
+      ].filter(Boolean);
 
       return (
         ring.length +
@@ -382,6 +476,221 @@ export function createComfortEventDetector({
       return pending.length;
     },
   };
+
+  // Closes every open segment in detection order (same order as `push`).
+  function closeOpenSegments(created) {
+    if (abruptLateralSegment) {
+      pushIfCreated(created, closeAbruptLateralSegment(abruptLateralSegment));
+    }
+    if (brakingSegment) {
+      pushIfCreated(created, closeBrakingSegment(brakingSegment));
+    }
+    if (accelerationSegment) {
+      pushIfCreated(created, closeAccelerationSegment(accelerationSegment));
+    }
+    if (turnSegment) {
+      pushIfCreated(created, closeTurnSegment(turnSegment));
+    }
+    if (verticalSegment) {
+      pushIfCreated(created, closeVerticalSegment(verticalSegment, ring));
+    }
+
+    abruptLateralSegment = null;
+    brakingSegment = null;
+    accelerationSegment = null;
+    turnSegment = null;
+    verticalSegment = null;
+  }
+
+  // Finalize in detection order so streaming and batch detection emit the
+  // same sequence of events.
+  function drainFinalized() {
+    const finalized = [];
+
+    while (pending.length > 0 && pending[0].postComplete) {
+      finalized.push(finalizePendingEvent(pending.shift(), findSpeedMetersPerSecond));
+    }
+
+    return finalized;
+  }
+}
+
+function pushIfCreated(created, pendingEvent) {
+  if (pendingEvent) {
+    created.push(pendingEvent);
+  }
+}
+
+function closeAbruptLateralSegment(segment) {
+  return pendingFromSegment(segment, createAbruptLateralEvent);
+}
+
+function closeBrakingSegment(segment) {
+  return meetsMinDuration(segment, HARD_BRAKING.minDurationMs)
+    ? pendingFromSegment(segment, createHardBrakingEvent)
+    : null;
+}
+
+function closeAccelerationSegment(segment) {
+  return meetsMinDuration(segment, STRONG_ACCELERATION.minDurationMs)
+    ? pendingFromSegment(segment, createStrongAccelerationEvent)
+    : null;
+}
+
+function closeTurnSegment(segment) {
+  return meetsMinDuration(segment, UNCOMFORTABLE_TURN.minDurationMs)
+    ? pendingFromSegment(segment, createUncomfortableTurnEvent)
+    : null;
+}
+
+// A closed vertical segment becomes a Comfort Event only when it is a
+// rough-road segment or an isolated impact; otherwise it is discarded. Its
+// post-event window starts at its last contributing reading, so readings
+// already seen while the segment was bridging a quiet gap are replayed from
+// the ring buffer.
+function closeVerticalSegment(segment, ring) {
+  if (!isVerticalEventSegment(segment)) {
+    return null;
+  }
+
+  const pendingEvent = pendingFromSegment(segment, createVerticalEvent);
+  const lastIndex = ring.indexOf(pendingEvent.lastSample);
+
+  if (lastIndex === -1 && ring.length > 0) {
+    // The last contributing reading already left the ring buffer.
+    pendingEvent.postTruncated = true;
+  }
+
+  for (const sample of ring.slice(lastIndex + 1)) {
+    observePostSample(pendingEvent, sample);
+  }
+
+  return pendingEvent;
+}
+
+function meetsMinDuration(segment, minDurationMs) {
+  return segment.endedAtMs - segment.startedAtMs >= minDurationMs;
+}
+
+/**
+ * Timestamp-driven first-order low-pass filter for each signal family, plus a
+ * short history of filtered values (numbers only, covering FILTER_HISTORY_MS)
+ * for windowed deltas and jerk. `update` returns the filtered values for the
+ * reading; an axis whose raw value is missing restarts its filter.
+ */
+function createFilteredSignal() {
+  const channels = [
+    { key: "longitudinal", axis: "longitudinal", timeConstantMs: FILTER.sustainedTimeConstantMs },
+    { key: "lateral", axis: "lateral", timeConstantMs: FILTER.sustainedTimeConstantMs },
+    { key: "abruptLateral", axis: "lateral", timeConstantMs: FILTER.abruptLateralTimeConstantMs },
+    { key: "vertical", axis: "vertical", timeConstantMs: FILTER.verticalTimeConstantMs },
+  ];
+  let state = null;
+  let previousTimestamp = null;
+  const history = [];
+
+  return {
+    reset() {
+      state = null;
+      previousTimestamp = null;
+      history.length = 0;
+    },
+    update(timestamp, raw) {
+      const dt = previousTimestamp === null ? null : timestamp - previousTimestamp;
+      const next = {};
+
+      for (const { key, axis, timeConstantMs } of channels) {
+        const value = raw?.[axis];
+        const previous = state?.[key];
+
+        if (!Number.isFinite(value)) {
+          next[key] = null;
+        } else if (!Number.isFinite(previous) || dt === null) {
+          next[key] = value;
+        } else {
+          const alpha = 1 - Math.exp(-dt / timeConstantMs);
+          next[key] = previous + alpha * (value - previous);
+        }
+      }
+
+      state = next;
+      previousTimestamp = timestamp;
+      history.push({ timestamp, ...next });
+
+      // Keep exactly one entry at or before the oldest window start.
+      while (history.length >= 2 && history[1].timestamp <= timestamp - FILTER_HISTORY_MS) {
+        history.shift();
+      }
+
+      return {
+        longitudinal: next.longitudinal,
+        lateral: next.lateral,
+        vertical: next.vertical,
+        abruptLateral: next.abruptLateral,
+      };
+    },
+    // Change of a filtered channel across the last `windowMs`, using the
+    // value linearly interpolated at the window start; null until the
+    // history reaches back that far.
+    delta(key, windowMs) {
+      const current = history.at(-1);
+      const start = interpolate(history, key, current.timestamp - windowMs);
+
+      return Number.isFinite(current?.[key]) && Number.isFinite(start) ? current[key] - start : null;
+    },
+    slope(key, windowMs) {
+      const current = history.at(-1);
+      const slopeKey = `${key}Slope${windowMs}`;
+
+      if (!(slopeKey in current)) {
+        const change = this.delta(key, windowMs);
+        current[slopeKey] = Number.isFinite(change) ? change / (windowMs / 1000) : null;
+      }
+
+      return current[slopeKey];
+    },
+    // Strongest windowed slope with the given sign among the readings of the
+    // last `withinMs` (including this one); null when there is none.
+    strongestSlopeWithin(key, windowMs, withinMs, sign) {
+      this.slope(key, windowMs);
+
+      const slopeKey = `${key}Slope${windowMs}`;
+      const since = history.at(-1).timestamp - withinMs;
+      let strongest = null;
+
+      for (const entry of history) {
+        const value = entry[slopeKey];
+
+        if (entry.timestamp >= since && Number.isFinite(value) && Math.sign(value) === sign && sign !== 0) {
+          strongest = strongest === null || Math.abs(value) > Math.abs(strongest) ? value : strongest;
+        }
+      }
+
+      return strongest;
+    },
+  };
+}
+
+function interpolate(history, key, timestamp) {
+  if (history.length === 0 || history[0].timestamp > timestamp) {
+    return null;
+  }
+
+  for (let index = 0; index < history.length - 1; index += 1) {
+    const before = history[index];
+    const after = history[index + 1];
+
+    if (after.timestamp >= timestamp) {
+      if (!Number.isFinite(before[key]) || !Number.isFinite(after[key])) {
+        return null;
+      }
+
+      const fraction = (timestamp - before.timestamp) / (after.timestamp - before.timestamp);
+      return before[key] + fraction * (after[key] - before[key]);
+    }
+  }
+
+  return null;
 }
 
 function snapshotPreWindow(ring, firstSample) {
@@ -523,10 +832,9 @@ export function countEventMotionDetailSamples(event) {
   );
 }
 
-// `previous` is `{ sample, vehicle }` for the prior reading (or null);
-// `axis` names the vehicle-frame axis that `value` came from.
-function appendSample(ring, segment, previous, sample, axis, value, comparePeak) {
-  const jerk = calculateJerk(previous, sample, axis, value);
+// `value` is the filtered signal checked against the threshold and `jerk`
+// its windowed jerk (null while the window is not yet covered).
+function appendSample(ring, segment, sample, value, jerk, comparePeak) {
   const peak = segment ? comparePeak(segment.peak, value) : value;
   const peakUpdated = !segment || peak === value;
   const peakJerk = updatePeakJerk(segment?.peakJerk, jerk);
@@ -635,6 +943,7 @@ function cloneSample(sample) {
 function createHardBrakingEvent(segment) {
   return {
     type: "hard-braking",
+    algorithmVersion: COMFORT_EVENT_ALGORITHM.version,
     startedAtMs: segment.startedAtMs,
     endedAtMs: segment.endedAtMs,
     explanation: "Hard braking was detected from sustained longitudinal deceleration.",
@@ -645,6 +954,7 @@ function createHardBrakingEvent(segment) {
       peakJerkMetersPerSecondCubed: roundMetric(segment.peakJerk ?? 0),
       peakAbsJerkMetersPerSecondCubed: roundMetric(Math.abs(segment.peakJerk ?? 0)),
       sampleCount: segment.sampleCount,
+      ...filteredSignalNote(FILTER.sustainedTimeConstantMs),
     },
   };
 }
@@ -652,6 +962,7 @@ function createHardBrakingEvent(segment) {
 function createStrongAccelerationEvent(segment) {
   return {
     type: "strong-acceleration",
+    algorithmVersion: COMFORT_EVENT_ALGORITHM.version,
     startedAtMs: segment.startedAtMs,
     endedAtMs: segment.endedAtMs,
     explanation: "Strong acceleration was detected from sustained longitudinal acceleration.",
@@ -662,6 +973,7 @@ function createStrongAccelerationEvent(segment) {
       peakJerkMetersPerSecondCubed: roundMetric(segment.peakJerk ?? 0),
       peakAbsJerkMetersPerSecondCubed: roundMetric(Math.abs(segment.peakJerk ?? 0)),
       sampleCount: segment.sampleCount,
+      ...filteredSignalNote(FILTER.sustainedTimeConstantMs),
     },
   };
 }
@@ -669,6 +981,7 @@ function createStrongAccelerationEvent(segment) {
 function createUncomfortableTurnEvent(segment) {
   return {
     type: "uncomfortable-turn",
+    algorithmVersion: COMFORT_EVENT_ALGORITHM.version,
     startedAtMs: segment.startedAtMs,
     endedAtMs: segment.endedAtMs,
     explanation: "An uncomfortable turn was detected from sustained lateral acceleration.",
@@ -679,6 +992,7 @@ function createUncomfortableTurnEvent(segment) {
       peakJerkMetersPerSecondCubed: roundMetric(segment.peakJerk ?? 0),
       peakAbsJerkMetersPerSecondCubed: roundMetric(Math.abs(segment.peakJerk ?? 0)),
       sampleCount: segment.sampleCount,
+      ...filteredSignalNote(FILTER.sustainedTimeConstantMs),
     },
   };
 }
@@ -689,16 +1003,14 @@ function createVerticalEvent(segment, findSpeed) {
     : createVerticalImpactEvent(segment, findSpeed);
 }
 
-// A closed vertical segment becomes a Comfort Event only when it is a
-// rough-road segment or an isolated impact; otherwise it is discarded.
 function isVerticalEventSegment(segment) {
-  return isRoughRoadSegment(segment) || Math.abs(segment.peak) >= VERTICAL_IMPACT_THRESHOLD;
+  return isRoughRoadSegment(segment) || Math.abs(segment.peak) >= VERTICAL_IMPACT.thresholdMetersPerSecondSquared;
 }
 
 function isRoughRoadSegment(segment) {
   return (
-    segment.sampleCount >= ROUGH_ROAD_MIN_SAMPLE_COUNT &&
-    segment.endedAtMs - segment.startedAtMs >= ROUGH_ROAD_MIN_DURATION_MS
+    segment.sampleCount >= ROUGH_ROAD.minSampleCount &&
+    segment.endedAtMs - segment.startedAtMs >= ROUGH_ROAD.minDurationMs
   );
 }
 
@@ -707,6 +1019,7 @@ function createVerticalImpactEvent(segment, findSpeed) {
 
   return {
     type: "vertical-impact",
+    algorithmVersion: COMFORT_EVENT_ALGORITHM.version,
     startedAtMs: segment.peakAtMs,
     endedAtMs: segment.peakAtMs,
     explanation: "An isolated vertical impact was detected from a short vertical acceleration spike.",
@@ -721,6 +1034,7 @@ function createVerticalImpactEvent(segment, findSpeed) {
       peakAbsJerkMetersPerSecondCubed: roundMetric(Math.abs(segment.peakJerk ?? 0)),
       speedAtPeakMetersPerSecond: roundNullableMetric(speedAtPeak),
       sampleCount: segment.sampleCount,
+      ...filteredSignalNote(FILTER.verticalTimeConstantMs),
     },
   };
 }
@@ -732,6 +1046,7 @@ function createRoughRoadEvent(segment, findSpeed) {
 
   return {
     type: "rough-road-segment",
+    algorithmVersion: COMFORT_EVENT_ALGORITHM.version,
     startedAtMs: segment.startedAtMs,
     endedAtMs: segment.endedAtMs,
     explanation: "A sustained rough-road segment was detected from repeated vertical acceleration changes.",
@@ -749,19 +1064,31 @@ function createRoughRoadEvent(segment, findSpeed) {
       speedAtEndMetersPerSecond: roundNullableMetric(speedAtEnd),
       speedResponse,
       sampleCount: segment.sampleCount,
+      ...filteredSignalNote(FILTER.verticalTimeConstantMs),
     },
   };
 }
 
-function calculateJerk(previous, sample, axis, value) {
-  const previousValue = previous?.vehicle?.[axis];
-  const elapsedSeconds = (sample?.timestamp - previous?.sample?.timestamp) / 1000;
+function createAbruptLateralEvent(segment) {
+  return {
+    type: "abrupt-lateral-variation",
+    algorithmVersion: COMFORT_EVENT_ALGORITHM.version,
+    startedAtMs: segment.startedAtMs,
+    endedAtMs: segment.endedAtMs,
+    explanation: "Abrupt lateral variation was detected from a fast side-to-side acceleration change.",
+    metrics: {
+      axis: "lateral",
+      lateralDeltaMetersPerSecondSquared: roundMetric(segment.peak),
+      peakJerkMetersPerSecondCubed: roundMetric(segment.peakJerk ?? 0),
+      peakAbsJerkMetersPerSecondCubed: roundMetric(Math.abs(segment.peakJerk ?? 0)),
+      ...filteredSignalNote(FILTER.abruptLateralTimeConstantMs),
+    },
+  };
+}
 
-  if (!Number.isFinite(previousValue) || !Number.isFinite(value) || elapsedSeconds <= 0) {
-    return null;
-  }
-
-  return (value - previousValue) / elapsedSeconds;
+// Peaks, deltas, and jerk in event metrics come from the filtered signal.
+function filteredSignalNote(timeConstantMs) {
+  return { filtered: true, filterTimeConstantMs: timeConstantMs };
 }
 
 function updatePeakJerk(currentPeakJerk, jerk) {
@@ -770,39 +1097,6 @@ function updatePeakJerk(currentPeakJerk, jerk) {
   }
 
   return Number.isFinite(currentPeakJerk) ? strongestAbs(currentPeakJerk, jerk) : jerk;
-}
-
-function detectAbruptLateralVariation(previous, sample, lateral) {
-  const previousSample = previous?.sample;
-  const previousLateral = previous?.vehicle?.lateral;
-  const elapsedSeconds = (sample?.timestamp - previousSample?.timestamp) / 1000;
-
-  if (!Number.isFinite(previousLateral) || !Number.isFinite(lateral) || elapsedSeconds <= 0) {
-    return null;
-  }
-
-  const lateralDelta = lateral - previousLateral;
-  const jerk = lateralDelta / elapsedSeconds;
-
-  if (
-    Math.abs(lateralDelta) < ABRUPT_LATERAL_DELTA_THRESHOLD ||
-    Math.abs(jerk) < ABRUPT_LATERAL_JERK_THRESHOLD
-  ) {
-    return null;
-  }
-
-  return {
-    type: "abrupt-lateral-variation",
-    startedAtMs: previousSample.timestamp,
-    endedAtMs: sample.timestamp,
-    explanation: "Abrupt lateral variation was detected from a fast side-to-side acceleration change.",
-    metrics: {
-      axis: "lateral",
-      lateralDeltaMetersPerSecondSquared: roundMetric(lateralDelta),
-      peakJerkMetersPerSecondCubed: roundMetric(jerk),
-      peakAbsJerkMetersPerSecondCubed: roundMetric(Math.abs(jerk)),
-    },
-  };
 }
 
 function strongestAbs(first, second) {
@@ -924,7 +1218,7 @@ function classifySpeedResponse(speedAtStart, speedAtEnd) {
     return "unknown";
   }
 
-  return speedAtEnd <= speedAtStart - ROUGH_ROAD_SPEED_REDUCTION_THRESHOLD
+  return speedAtEnd <= speedAtStart - ROUGH_ROAD.speedReductionThresholdMetersPerSecond
     ? "reduced"
     : "maintained";
 }
@@ -956,4 +1250,14 @@ function roundMetric(value) {
 
 function roundNullableMetric(value) {
   return Number.isFinite(value) ? roundMetric(value) : null;
+}
+
+function deepFreeze(value) {
+  for (const nested of Object.values(value)) {
+    if (nested && typeof nested === "object") {
+      deepFreeze(nested);
+    }
+  }
+
+  return Object.freeze(value);
 }

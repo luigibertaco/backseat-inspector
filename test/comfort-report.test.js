@@ -7,6 +7,7 @@ import {
   createStoragePersistenceFailedMarker,
 } from "../src/trip-storage-budget.js";
 import { compactTripFromMotionFixture } from "./support/compact-trip.js";
+import { heldMotion } from "./support/motion-fixtures.js";
 
 test("Comfort Report calculates GPS aggregates from a finished Trip", () => {
   const report = createComfortReport(compactTripFromMotionFixture({
@@ -66,8 +67,8 @@ test("Comfort Report includes detected Comfort Events with explanations and inte
     streams: {
       motion: [
         { timestamp: 0, acceleration: { x: 0, y: 0, z: 0 } },
-        { timestamp: 500, acceleration: { x: 0, y: -3.2, z: 0 } },
-        { timestamp: 1000, acceleration: { x: 0, y: -0.2, z: 0 } },
+        ...heldMotion(500, 2_000, { y: -3.2 }),
+        { timestamp: 2000, acceleration: { x: 0, y: -0.2, z: 0 } },
       ],
       gps: [],
     },
@@ -75,7 +76,7 @@ test("Comfort Report includes detected Comfort Events with explanations and inte
 
   assert.equal(report.comfortEvents.length, 1);
   assert.equal(report.comfortEvents[0].type, "hard-braking");
-  assert.equal(report.comfortEvents[0].eventId, "hard-braking-500-500-0");
+  assert.equal(report.comfortEvents[0].eventId, "hard-braking-600-2000-0");
   assert.match(report.comfortEvents[0].explanation, /braking/i);
   assert.equal(report.comfortEvents[0].metrics.axis, "longitudinal");
   assert.equal(report.comfortEvents[0].metrics.peakAbsMetersPerSecondSquared, 3.2);
@@ -246,8 +247,7 @@ function tripWithEventsAndConfidenceMarkers() {
     streams: {
       motion: [
         { timestamp: 0, acceleration: { x: 0, y: 0, z: 0.1 } },
-        { timestamp: 250, acceleration: { x: 0, y: -3.2, z: 0.1 } },
-        { timestamp: 500, acceleration: { x: 0, y: -0.2, z: 0.1 } },
+        ...heldMotion(250, 1_100, { y: -3.2, z: 0.1 }),
         { timestamp: 1250, acceleration: { x: 0, y: 0, z: 1.8 } },
         { timestamp: 1500, acceleration: { x: 0, y: 0, z: -1.9 } },
         { timestamp: 1750, acceleration: { x: 0, y: 0, z: 2.1 } },
