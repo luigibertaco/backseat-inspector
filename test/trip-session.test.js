@@ -8,6 +8,7 @@ import {
   createTripRecorder,
   recoverInterruptedTrip,
 } from "../src/trip-recorder.js";
+import { createSettingsStore, SETTINGS_KEY } from "../src/settings.js";
 import { createTripReview } from "../src/trip-review.js";
 import { createTripSession } from "../src/trip-session.js";
 
@@ -66,6 +67,7 @@ function createHarness({
   // Each calibration run takes the next entry (the last one repeats); an
   // entry may be an array of samples or a function returning a promise.
   calibrationRuns = [stableCalibrationSamples()],
+  settings = createSettingsStore(),
 } = {}) {
   const calibrationCalls = [];
   const steps = [];
@@ -171,6 +173,7 @@ function createHarness({
       clearTimer: (id) => timers.clearTimeout(id),
     },
     onError: (error) => steps.push(`error:${error.message}`),
+    settings,
   });
 
   return {
@@ -214,8 +217,14 @@ async function storeWithInterruptedTrip() {
   return store;
 }
 
+function comfortSignalOnSettings() {
+  const settings = createSettingsStore();
+  settings.save({ showComfortSignal: true });
+  return settings;
+}
+
 test("start, samples and finish lead to a Comfort Report for the finished Trip", async () => {
-  const harness = createHarness();
+  const harness = createHarness({ settings: comfortSignalOnSettings() });
   const { session } = harness;
 
   await session.initialize();
@@ -257,13 +266,54 @@ test("start, samples and finish lead to a Comfort Report for the finished Trip",
 });
 
 test("the Comfort Signal decays on a timer and requests live renders", async () => {
-  const harness = createHarness();
+  const harness = createHarness({ settings: comfortSignalOnSettings() });
 
   await harness.session.start({ mountingMode: "fixed-mount" });
   const before = harness.liveRenders;
   harness.timers.fireAll();
   assert.ok(harness.liveRenders > before);
   await harness.session.finish();
+});
+
+test("with the live Comfort Signal off (the default), recording runs no Comfort Signal or decay timer", async () => {
+  const harness = createHarness();
+
+  assert.equal(harness.session.state.showComfortSignal, false);
+  await harness.session.start({ mountingMode: "fixed-mount" });
+
+  assert.equal(harness.screen, "recording");
+  assert.equal(harness.session.state.comfortSignal, undefined);
+  assert.equal(harness.captures[0].options.signal, null, "capture observes no Comfort Signal");
+  assert.equal(harness.timers.active.size, 0, "no decay timer");
+
+  const before = harness.liveRenders;
+  harness.captures[0].options.onSample();
+  assert.ok(harness.liveRenders > before, "samples still request live status renders");
+  await harness.session.finish();
+  assert.equal(harness.timers.active.size, 0);
+});
+
+test("toggling the live Comfort Signal persists the setting and applies to the next recording", async () => {
+  const items = new Map();
+  const storage = { getItem: (key) => items.get(key) ?? null, setItem: (key, value) => items.set(key, value) };
+  const harness = createHarness({ settings: createSettingsStore(storage) });
+  const rendersBefore = harness.fullRenders;
+
+  harness.session.setShowComfortSignal(true);
+
+  assert.equal(harness.session.state.showComfortSignal, true);
+  assert.ok(harness.fullRenders > rendersBefore, "the start screen re-renders");
+  assert.deepEqual(JSON.parse(items.get(SETTINGS_KEY)), { showComfortSignal: true });
+
+  await harness.session.start({ mountingMode: "fixed-mount" });
+  assert.equal(harness.session.state.comfortSignal.tone, "calm");
+  assert.ok(harness.captures[0].options.signal);
+  await harness.session.finish();
+
+  const reloaded = createHarness({ settings: createSettingsStore(storage) });
+  assert.equal(reloaded.session.state.showComfortSignal, true, "kept across page loads");
+  reloaded.session.setShowComfortSignal(false);
+  assert.equal(createSettingsStore(storage).load().showComfortSignal, false);
 });
 
 test("the permission request starts synchronously inside the command", async () => {

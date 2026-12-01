@@ -8,6 +8,17 @@ export const RECORDING_GAP_MARKER = "recording-gap";
  * time is known at all.
  */
 export function findLastRecordedTimeMs(trip) {
+  const known = recordedTimeCandidates(trip).filter(Number.isFinite);
+
+  if (known.length > 0) {
+    return Math.max(...known);
+  }
+
+  const startedAtMs = Date.parse(trip?.timestamps?.startedAt ?? "");
+  return Number.isFinite(startedAtMs) ? startedAtMs : null;
+}
+
+function recordedTimeCandidates(trip) {
   const candidates = [trip?.motionSummary?.lastTimestamp];
 
   for (const sample of Array.isArray(trip?.streams?.gps) ? trip.streams.gps : []) {
@@ -20,14 +31,7 @@ export function findLastRecordedTimeMs(trip) {
     }
   }
 
-  const known = candidates.filter(Number.isFinite);
-
-  if (known.length > 0) {
-    return Math.max(...known);
-  }
-
-  const startedAtMs = Date.parse(trip?.timestamps?.startedAt ?? "");
-  return Number.isFinite(startedAtMs) ? startedAtMs : null;
+  return candidates;
 }
 
 /**

@@ -42,7 +42,6 @@ export function createComfortSignal({
     return {
       level: roundLevel(level),
       tone: toneForLevel(level),
-      className: `comfort-signal-${toneForLevel(level)}`,
     };
   }
 }

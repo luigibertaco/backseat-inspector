@@ -8,6 +8,7 @@ import { createComfortSignal as createDefaultComfortSignal } from "./comfort-sig
 import { describeMotionBlock } from "./permissions.js";
 import { createRenderScheduler } from "./render-scheduler.js";
 import { createEpochClock } from "./sensor-normalization.js";
+import { createSettingsStore } from "./settings.js";
 import { createTripFinisher } from "./trip-finish.js";
 import {
   createTripRecorder,
@@ -45,7 +46,16 @@ export const COMFORT_SIGNAL_DECAY_INTERVAL_MS = 250;
  * `calibrateAgain()` or `startAnyway()` (the Trip then carries the
  * calibration's Confidence Markers). Continuing an interrupted Trip keeps its
  * stored calibration and does not calibrate again.
+ *
+ * The live Comfort Signal is a per-device setting (`settings`, off by
+ * default; ADR 0006). When it is off, recording creates no Comfort Signal,
+ * runs no decay timer, and passes no signal to capture: nothing else reads
+ * it (Comfort Events are detected by the recorder), so there is no reason to
+ * observe samples for it. The setting applies when recording begins.
  */
+// Lint allow-list: ESLint's complexity counts each defaulted option below, so
+// this factory's injectable dependencies (not branching) put it over 15.
+// eslint-disable-next-line complexity -- TODO(#49): revisit if the body grows branches
 export function createTripSession({
   permissionFlow,
   store,
@@ -65,6 +75,7 @@ export function createTripSession({
   timers = globalThis,
   renderScheduler: schedulerOptions = {},
   formatError = formatActionError,
+  settings = createSettingsStore(),
   onError = (error) => console.error(error),
 } = {}) {
   let recorder = null;
@@ -85,6 +96,7 @@ export function createTripSession({
   // Summaries of stored finished Trips for the start screen (see
   // store.listTrips()); refreshed after commands that change them.
   let storedTrips = [];
+  let showComfortSignal = settings.load().showComfortSignal;
 
   const liveRenderScheduler = createRenderScheduler({ ...schedulerOptions, render: () => renderLive() });
   // Finish order lives in createTripFinisher: stop capture, finish in the
@@ -109,6 +121,7 @@ export function createTripSession({
         activeTrip,
         recordingStatus: recorder?.recordingStatus() ?? null,
         comfortSignal: comfortSignal?.snapshot(),
+        showComfortSignal,
         wakeLock: wakeLock?.snapshot(),
         calibration,
         storedTrips,
@@ -137,6 +150,11 @@ export function createTripSession({
     dismissNotices() {
       error = null;
       notices = [];
+      requestFullRender();
+    },
+    /** Turns the live Comfort Signal on or off for future recordings on this device. */
+    setShowComfortSignal(enabled) {
+      showComfortSignal = settings.save({ showComfortSignal: enabled === true }).showComfortSignal;
       requestFullRender();
     },
     cancelLiveRender() {
@@ -432,7 +450,7 @@ export function createTripSession({
       // While recording, the screen reads recorder.recordingStatus(); the
       // full Trip is only copied out when the Trip finishes.
       activeTrip = null;
-      comfortSignal = createComfortSignal();
+      comfortSignal = showComfortSignal ? createComfortSignal() : null;
       startComfortSignalDecay();
       capture = createCapture({
         recorder,
@@ -492,6 +510,11 @@ export function createTripSession({
 
   function startComfortSignalDecay() {
     stopComfortSignalDecay();
+
+    if (!comfortSignal) {
+      return;
+    }
+
     comfortSignalTimer = timers.setInterval?.(() => {
       comfortSignal?.tick(clock.now());
       requestLiveRender();

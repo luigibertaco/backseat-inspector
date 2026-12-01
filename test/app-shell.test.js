@@ -537,51 +537,90 @@ test("recording status labels each Storage state and escapes the status values",
   assert.match(status("saved"), /&lt;b&gt;recording&lt;\/b&gt;/);
 });
 
-test("recording live view renders only the status region and panel class, matching the full screen", () => {
+const RECORDING_STATUS = {
+  status: "recording",
+  motionSamplesObserved: 99,
+  eventSamplesKept: 0,
+  comfortEvents: 0,
+  gpsSamples: 4,
+  storage: "memory-only",
+};
+
+test("recording live view renders only the status region and Comfort Signal cue, matching the full screen", () => {
   const shell = createAppShell("recording");
   const tripRecording = {
-    recordingStatus: {
-      status: "recording",
-      motionSamplesObserved: 99,
-      eventSamplesKept: 0,
-      comfortEvents: 0,
-      gpsSamples: 4,
-      storage: "memory-only",
-    },
-    comfortSignal: { tone: "noticeable", className: "comfort-signal-noticeable" },
+    recordingStatus: RECORDING_STATUS,
+    comfortSignal: { level: 0.4, tone: "noticeable" },
+    showComfortSignal: true,
     wakeLock: { state: "active", label: "Active" },
   };
   const live = renderRecordingLiveView(shell, tripRecording);
   const full = renderAppShell(shell, null, tripRecording);
 
-  assert.equal(live.panelClass, "app-panel comfort-signal-noticeable");
+  assert.equal(live.cueClass, "comfort-cue comfort-cue-noticeable");
+  assert.equal(live.panelClass, undefined, "the panel class no longer changes while recording");
   assert.match(live.statusHtml, /^<dl[^>]+data-region="recording-status"/);
   assert.doesNotMatch(live.statusHtml, /Finish Trip|data-action="primary"/);
   assert.ok(full.includes(live.statusHtml));
-  assert.ok(full.includes(`class="${live.panelClass}"`));
+  assert.ok(full.includes(`class="${live.cueClass}" data-region="comfort-cue"`));
   assert.deepEqual(renderRecordingLiveView(createAppShell("start"), tripRecording).statusHtml, "");
+  assert.equal(renderRecordingLiveView(createAppShell("start"), tripRecording).cueClass, null);
 });
 
-test("recording screen uses Comfort Signal as ambient color without live scoring language", () => {
+test("recording screen with the live Comfort Signal off shows no cue and no Comfort Signal classes", () => {
+  const shell = createAppShell("recording");
+  const tripRecording = {
+    recordingStatus: RECORDING_STATUS,
+    // Even a stray Comfort Signal is not shown while the setting is off.
+    comfortSignal: { level: 1, tone: "strong" },
+    showComfortSignal: false,
+  };
+  const html = renderAppShell(shell, null, tripRecording);
+
+  assert.match(html, /<section class="app-panel" aria-labelledby="screen-title">/);
+  assert.doesNotMatch(html, /comfort-signal-|comfort-cue|data-region="comfort-cue"/);
+  assert.equal(renderRecordingLiveView(shell, tripRecording).cueClass, null);
+  assert.equal(renderRecordingLiveView(shell, { recordingStatus: RECORDING_STATUS }).cueClass, null);
+});
+
+test("recording screen with the live Comfort Signal on shows a small tone cue without recolouring the panel", () => {
   const html = renderAppShell(createAppShell("recording"), null, {
-    recordingStatus: {
-      status: "recording",
-      motionSamplesObserved: 0,
-      eventSamplesKept: 0,
-      comfortEvents: 0,
-      gpsSamples: 0,
-      storage: "saved",
-    },
-    comfortSignal: {
-      tone: "strong",
-      className: "comfort-signal-strong",
-    },
+    recordingStatus: { ...RECORDING_STATUS, storage: "saved" },
+    comfortSignal: { level: 0.9, tone: "strong" },
+    showComfortSignal: true,
   });
 
-  assert.match(html, /app-panel[^"]*comfort-signal-strong/);
+  assert.match(html, /<div class="comfort-cue comfort-cue-strong" data-region="comfort-cue" aria-hidden="true"><\/div>/);
+  assert.match(html, /<section class="app-panel" aria-labelledby="screen-title">/);
+  assert.doesNotMatch(html, /comfort-signal-/);
+  assert.match(html, /data-action="primary">Finish Trip/);
   assert.doesNotMatch(html, /Comfort Index/);
   assert.doesNotMatch(html, /safety/i);
   assert.doesNotMatch(html, /warning/i);
+});
+
+test("the Comfort Signal cue only uses known tone classes", () => {
+  const live = renderRecordingLiveView(createAppShell("recording"), {
+    recordingStatus: RECORDING_STATUS,
+    comfortSignal: { tone: '"><script>' },
+    showComfortSignal: true,
+  });
+
+  assert.equal(live.cueClass, "comfort-cue comfort-cue-calm");
+});
+
+test("start screen offers the live Comfort Signal toggle, off by default, near the mounting modes", () => {
+  const off = renderAppShell(createAppShell("start"));
+  const on = renderAppShell(createAppShell("start"), null, { showComfortSignal: true });
+
+  assert.match(off, /data-action="toggle-comfort-signal" aria-pressed="false"[^>]*>\s*Live Comfort Signal: Off/);
+  assert.match(on, /data-action="toggle-comfort-signal" aria-pressed="true"[^>]*>\s*Live Comfort Signal: On/);
+  assert.match(off, /Shows a small cue while recording\. Leave off if the driver can see the screen\./);
+  const toggleAt = off.indexOf("toggle-comfort-signal");
+  assert.ok(off.indexOf('data-mounting-mode="horizontal-console"') < toggleAt, "after the mounting modes");
+  assert.ok(toggleAt < off.indexOf('data-action="primary"'), "before Start Trip");
+  assert.doesNotMatch(renderAppShell(createAppShell("recording")), /toggle-comfort-signal/);
+  assert.doesNotMatch(renderAppShell(createAppShell("comfort-report")), /toggle-comfort-signal/);
 });
 
 test("static entrypoint mounts the app shell with a browser module", async () => {
@@ -673,6 +712,7 @@ test("start screen shows a calm calibrating state with Start Trip disabled", () 
   assert.match(html, /Keep the car stopped and the phone still/);
   assert.match(html, /data-action="primary" disabled>Calibrating/);
   assert.doesNotMatch(html, /data-mounting-mode=/, "mounting mode is fixed while calibrating");
+  assert.doesNotMatch(html, /toggle-comfort-signal/, "the Comfort Signal setting is hidden while calibrating");
   assert.doesNotMatch(html, /data-trip-recovery=/);
   assert.doesNotMatch(html, /data-calibration=/);
 });

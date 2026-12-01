@@ -35,6 +35,9 @@ export const CORRUPT_TRIP_NOTICE =
 export const STALE_SCHEMA_TRIP_NOTICE =
   "An interrupted Trip saved by an older version of Backseat Inspector was discarded because Trips are now stored in a compact format, so it cannot be recovered.";
 
+// Lint allow-list: ESLint's complexity counts each defaulted option below, so
+// this factory's injectable dependencies (not branching) put it over 15.
+// eslint-disable-next-line complexity -- TODO(#49): revisit if the body grows branches
 export function createTripRecorder({
   store,
   now = () => new Date().toISOString(),
@@ -434,20 +437,9 @@ export function createTripRecorder({
 
 export async function recoverInterruptedTrip({ store, now = () => new Date().toISOString() } = {}) {
   await store?.discardStaleSchemaTrips?.();
-  let interruptedTrip = await store?.loadActiveTrip?.();
+  const loadedTrip = await store?.loadActiveTrip?.();
   const notices = store?.consumeNotices?.() ?? [];
-
-  // Stores without startup cleanup still must not resume an older-schema Trip.
-  if (interruptedTrip && interruptedTrip.schemaVersion !== TRIP_SCHEMA_VERSION) {
-    await store.clearActiveTrip?.();
-    await store.deleteTrip?.(interruptedTrip.tripId);
-
-    if (interruptedTrip.status === "recording" && !notices.includes(STALE_SCHEMA_TRIP_NOTICE)) {
-      notices.push(STALE_SCHEMA_TRIP_NOTICE);
-    }
-
-    interruptedTrip = null;
-  }
+  const interruptedTrip = await discardOlderSchemaTrip(store, loadedTrip, notices);
 
   if (!interruptedTrip || interruptedTrip.status !== "recording") {
     return {
@@ -500,6 +492,24 @@ export async function recoverInterruptedTrip({ store, now = () => new Date().toI
       await store.deleteTrip?.(interruptedTrip.tripId);
     },
   };
+}
+
+// Stores without startup cleanup still must not resume an older-schema Trip:
+// such a Trip is deleted (with a notice when it was still recording) and
+// null is returned in its place.
+async function discardOlderSchemaTrip(store, trip, notices) {
+  if (!trip || trip.schemaVersion === TRIP_SCHEMA_VERSION) {
+    return trip;
+  }
+
+  await store.clearActiveTrip?.();
+  await store.deleteTrip?.(trip.tripId);
+
+  if (trip.status === "recording" && !notices.includes(STALE_SCHEMA_TRIP_NOTICE)) {
+    notices.push(STALE_SCHEMA_TRIP_NOTICE);
+  }
+
+  return null;
 }
 
 export function createMemoryTripStore(initialTrip = null) {
@@ -780,13 +790,7 @@ function sortNewestFirst(summaries) {
 // `storage-persistence-failed` marker. Passing only `tripId` loads the
 // finished Trip from the store instead.
 export async function saveTripReview({ store, trip: givenTrip = null, tripId = givenTrip?.tripId, review } = {}) {
-  if (!store?.saveTrip || (!givenTrip && !store?.loadTrip)) {
-    throw new Error("Trip Review persistence requires a store with loadTrip() and saveTrip().");
-  }
-
-  if (!tripId || review?.tripId !== tripId || (givenTrip && givenTrip.tripId !== tripId)) {
-    throw new Error("Trip Review must belong to the same Trip before it can be saved.");
-  }
+  assertTripReviewSaveable({ store, givenTrip, tripId, review });
 
   const trip = givenTrip ? clone(givenTrip) : await store.loadTrip(tripId);
 
@@ -796,6 +800,16 @@ export async function saveTripReview({ store, trip: givenTrip = null, tripId = g
 
   trip.tripReview = clone(review);
   return persistFinishedTrip({ store, trip, clearActiveOnlyIfSameTrip: true });
+}
+
+function assertTripReviewSaveable({ store, givenTrip, tripId, review }) {
+  if (!store?.saveTrip || (!givenTrip && !store?.loadTrip)) {
+    throw new Error("Trip Review persistence requires a store with loadTrip() and saveTrip().");
+  }
+
+  if (!tripId || review?.tripId !== tripId || (givenTrip && givenTrip.tripId !== tripId)) {
+    throw new Error("Trip Review must belong to the same Trip before it can be saved.");
+  }
 }
 
 export function getOrCreateLocalDeviceId(
@@ -891,6 +905,11 @@ async function persistFinishedTrip({
       .catch(() => {});
   }
 
+  await clearFinishedActiveTrip(store, trip, clearActiveOnlyIfSameTrip);
+  return clone(trip);
+}
+
+async function clearFinishedActiveTrip(store, trip, clearActiveOnlyIfSameTrip) {
   try {
     if (!clearActiveOnlyIfSameTrip || (await store.loadActiveTrip?.())?.tripId === trip.tripId) {
       await store.clearActiveTrip?.();
@@ -899,8 +918,6 @@ async function persistFinishedTrip({
     // The finished Trip is saved; a leftover active copy only means recovery
     // may offer it again, where it can be discarded.
   }
-
-  return clone(trip);
 }
 
 // Trims Event Motion Detail to the active Trip budget and, when it did, adds

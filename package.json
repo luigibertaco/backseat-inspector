@@ -5,6 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/serve-static.js",
+    "lint": "eslint src",
     "test": "node --test"
+  },
+  "devDependencies": {
+    "eslint": "9.39.5"
   }
 }
